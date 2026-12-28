@@ -203,7 +203,7 @@
 <body>
 
 <header>
-  <h1>Boundary Overlay Tool <span class="ver">v12</span></h1>
+  <h1>Boundary Overlay Tool <span class="ver">v13</span></h1>
   <p class="sub">// take the outline of a city or country, drop it somewhere else, actual size preserved (best at city/country scale, not continent scale)</p>
 
   <div class="row">
@@ -352,18 +352,19 @@ let targetLayer = null;
 // ---- Nominatim helpers, throttled to ~1 request/second ----
 const NOMINATIM = 'https://nominatim.openstreetmap.org';
 const MIN_GAP_MS = 1100;
-let lastDispatch = 0;
-let queueTail = Promise.resolve();
+let nextSlot = 0; // earliest time (ms) the next Nominatim request may start
 
+// Nominatim asks for at most one request per second. That limits how often a
+// request STARTS, not how many are in flight, so each request reserves the next
+// free start slot and then runs without waiting for earlier answers. (v12 and
+// older waited for each answer, so slow outline downloads queued up one by one.)
 function throttledFetch(url, opts) {
-  const run = queueTail.then(async () => {
-    const wait = Math.max(0, lastDispatch + MIN_GAP_MS - Date.now());
-    if (wait > 0) await new Promise(r => setTimeout(r, wait));
-    lastDispatch = Date.now();
-    return fetch(url, opts);
-  });
-  queueTail = run.catch(() => {});
-  return run;
+  const now = Date.now();
+  const slot = Math.max(now, nextSlot);
+  nextSlot = slot + MIN_GAP_MS;
+  const wait = slot - now;
+  const ready = wait > 0 ? new Promise(r => setTimeout(r, wait)) : Promise.resolve();
+  return ready.then(() => fetch(url, opts));
 }
 
 async function searchPlaces(q, limit) {
@@ -425,17 +426,20 @@ async function findAreaFallbacks(place) {
 
 // For the dropdown: every area that shares a name with a point result, so a
 // point like "Perth, Western Australia" is followed by the areas called Perth
-// (suburb, council area...) and, if OpenStreetMap has one, "Greater Perth".
-// Names must contain the point's name, which drops the state and the country
-// that the same query also returns. Largest bounding box first.
-async function findAreaCandidates(place) {
+// (suburb, council area...). One search per point: the extra "Greater <name>"
+// search of v9 to v12 never found anything for Perth, and the metro button now
+// covers that need. Names must contain the point's name, which drops the state
+// and the country that the same query also returns. Largest bounding box first.
+// isStale() lets the caller stop the search once the user has moved on.
+async function findAreaCandidates(place, isStale) {
   const a = place.address || {};
   const name = place.name || place.display_name.split(',')[0];
   const where = [a.state, a.country].filter(Boolean).join(', ');
-  const queries = [name, `Greater ${name}`].map(n => [n, where].filter(Boolean).join(', '));
+  const queries = [[name, where].filter(Boolean).join(', ')];
   const seen = new Set();
   const out = [];
   for (const q of queries) {
+    if (isStale && isStale()) break;
     let results = [];
     try { results = await searchPlaces(q, 10); } catch (e) { continue; }
     for (const r of results) {
@@ -481,7 +485,8 @@ async function resolveBoundary(place) {
 //    polygons so the result still shows
 const OVERPASS = 'https://overpass-api.de/api/interpreter';
 const OVERPASS_TYPE = { relation: 'rel', way: 'way', node: 'node' };
-const MAX_METRO_AREAS = 400; // 400 areas = 10 outline requests, about 11 seconds at 1 request/second
+const MAX_METRO_AREAS = 400; // 400 areas = 8 outline requests, started 1.1 s apart
+const outlineCache = new Map(); // relation id -> { name, polys }, kept until the page is closed
 
 // Each outline is simplified on its own, which leaves hairline gaps between
 // neighbouring areas. After merging they show up as thousands of tiny holes,
@@ -545,24 +550,43 @@ async function collectMetro(base, radiusKm, levelOverride, onProgress) {
   }
 
   const idList = [...ids];
-  const threshold = Number(level) <= 6 ? 0.002 : 0.0005; // outline simplification in degrees
-  const polys = [];
-  const names = [];
-  for (let i = 0; i < idList.length; i += 40) {
-    const chunk = idList.slice(i, i + 40);
-    onProgress(`Loading outlines ${i + 1} to ${i + chunk.length} of ${idList.length}…`);
+  // Outline simplification in degrees. 0.001 is about 110 m, which is invisible
+  // at metro scale and keeps the downloads small.
+  const threshold = Number(level) <= 6 ? 0.003 : 0.001;
+
+  // Outlines already loaded in this session are reused (changing the radius, or
+  // picking the same city again, only downloads what is new). The rest are
+  // requested in batches of 50 (the Nominatim maximum), all started at once;
+  // throttledFetch spaces their starts 1.1 s apart.
+  const missing = idList.filter(id => !outlineCache.has(id));
+  const chunks = [];
+  for (let i = 0; i < missing.length; i += 50) chunks.push(missing.slice(i, i + 50));
+  let loaded = idList.length - missing.length;
+  if (missing.length) onProgress(`Loading ${missing.length} outlines (${loaded} already loaded)…`);
+  await Promise.all(chunks.map(async (chunk) => {
     const url = `${NOMINATIM}/lookup?osm_ids=${chunk.map(id => 'R' + id).join(',')}` +
       `&format=jsonv2&polygon_geojson=1&polygon_threshold=${threshold}`;
     const res = await throttledFetch(url);
     if (!res.ok) throw new Error(`Nominatim answered HTTP ${res.status}`);
     const data = await res.json();
+    for (const id of chunk) outlineCache.set(id, { name: '', polys: [] }); // also remembers "no outline"
     for (const item of data) {
       const g = item.geojson;
       if (!hasArea(g)) continue;
-      names.push(item.name || item.display_name.split(',')[0]);
-      if (g.type === 'Polygon') polys.push(g.coordinates);
-      else g.coordinates.forEach(p => polys.push(p));
+      const polys = g.type === 'Polygon' ? [g.coordinates] : g.coordinates;
+      outlineCache.set(Number(item.osm_id), { name: item.name || item.display_name.split(',')[0], polys });
     }
+    loaded += chunk.length;
+    onProgress(`Loaded ${loaded} of ${idList.length} outlines…`);
+  }));
+
+  const polys = [];
+  const names = [];
+  for (const id of idList) {
+    const entry = outlineCache.get(id);
+    if (!entry || !entry.polys.length) continue;
+    names.push(entry.name);
+    entry.polys.forEach(p => polys.push(p));
   }
   if (!polys.length) throw new Error(`No outlines came back for the ${idList.length} areas found at level ${level}.`);
 
@@ -754,6 +778,7 @@ function wireAutocomplete(inputId, suggBoxId, onPick, rememberPick) {
     div.appendChild(name);
     div.appendChild(meta);
     div.addEventListener('click', () => {
+      searchToken++; // stop the dropdown's own searches, the pick needs the request slots
       input.value = r.display_name;
       box.style.display = 'none';
       rememberPick(r);
@@ -775,23 +800,25 @@ function wireAutocomplete(inputId, suggBoxId, onPick, rememberPick) {
   }
 
   // A point result has no outline, so list the areas that share its name right
-  // under it. Done one point at a time (Nominatim allows ~1 request/second), so
-  // the list fills in over a few seconds. Capped at 3 points per search.
+  // under it. One search per point, all started together (throttledFetch spaces
+  // their starts 1.1 s apart, as Nominatim asks), each list appearing as soon as
+  // its answer arrives. Capped at 3 points per search.
   async function expandPoints(results, rows, token) {
-    let expanded = 0;
-    for (let i = 0; i < results.length && expanded < 3; i++) {
-      const r = results[i];
-      if (r.osm_type !== 'node') continue;
-      expanded++;
+    const isStale = () => token !== searchToken;
+    const pointRows = [];
+    for (let i = 0; i < results.length && pointRows.length < 3; i++) {
+      if (results[i].osm_type === 'node') pointRows.push(i);
+    }
+    await Promise.all(pointRows.map(async (i) => {
       const note = document.createElement('div');
       note.className = 'note';
       note.textContent = 'looking for areas with this name…';
       rows[i].after(note);
-      const candidates = await findAreaCandidates(r);
-      if (token !== searchToken) return;
+      const candidates = await findAreaCandidates(results[i], isStale);
+      if (isStale()) return;
       if (!candidates.length) {
         note.textContent = 'no area outline found for this name';
-        continue;
+        return;
       }
       note.remove();
       let anchor = rows[i];
@@ -800,7 +827,7 @@ function wireAutocomplete(inputId, suggBoxId, onPick, rememberPick) {
         anchor.after(row);
         anchor = row;
       });
-    }
+    }));
   }
 
   document.addEventListener('click', (e) => {
