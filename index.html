@@ -331,8 +331,8 @@ function throttledFetch(url, opts) {
   return run;
 }
 
-async function searchPlaces(q) {
-  const url = `${NOMINATIM}/search?format=jsonv2&q=${encodeURIComponent(q)}&limit=6&addressdetails=1`;
+async function searchPlaces(q, limit) {
+  const url = `${NOMINATIM}/search?format=jsonv2&q=${encodeURIComponent(q)}&limit=${limit || 6}&addressdetails=1`;
   const res = await throttledFetch(url, { headers: { 'Accept-Language': 'en' } });
   if (!res.ok) throw new Error('search failed');
   return res.json();
@@ -363,6 +363,49 @@ function chooseThreshold(place) {
   if (span > 5) return 0.01;   // most other countries
   if (span > 1) return 0.002;  // small countries / large metro regions
   return 0;                    // city scale: full detail
+}
+
+// ---- finding an area boundary for a picked place ----
+// Nominatim often ranks a point (an OSM "node", e.g. the place=city marker for
+// Perth, WA) above the administrative area of the same name. A node never has
+// a polygon, so the lookup returns a Point and there is nothing to draw.
+// When that happens, search again for the same name (same state and country)
+// and take the first boundary/place result that is not a node and that does
+// return a Polygon or MultiPolygon.
+function hasArea(geojson) {
+  return !!geojson && (geojson.type === 'Polygon' || geojson.type === 'MultiPolygon');
+}
+
+async function findAreaFallbacks(place) {
+  const a = place.address || {};
+  const name = place.name || place.display_name.split(',')[0];
+  const q = [name, a.state, a.country].filter(Boolean).join(', ');
+  const results = await searchPlaces(q, 10);
+  return results.filter(r =>
+    r.osm_type !== 'node' &&
+    !(r.osm_type === place.osm_type && r.osm_id === place.osm_id) &&
+    (r.category === 'boundary' || r.category === 'place')
+  );
+}
+
+// Returns { place, geojson, substituted } or null if no area could be found.
+// "place" is the result actually used, which differs from the picked one when
+// substituted is true.
+async function resolveBoundary(place) {
+  try {
+    const full = await fetchBoundary(place.osm_type, place.osm_id, chooseThreshold(place));
+    if (hasArea(full.geojson)) return { place, geojson: full.geojson, substituted: false };
+  } catch (e) { /* fall through to the fallback search */ }
+
+  let candidates = [];
+  try { candidates = await findAreaFallbacks(place); } catch (e) { return null; }
+  for (const c of candidates.slice(0, 3)) {
+    try {
+      const full = await fetchBoundary(c.osm_type, c.osm_id, chooseThreshold(c));
+      if (hasArea(full.geojson)) return { place: c, geojson: full.geojson, substituted: true };
+    } catch (e) { /* try the next candidate */ }
+  }
+  return null;
 }
 
 // ---- geometry helpers ----
@@ -476,25 +519,30 @@ let lastPickedReference = null;
 
 async function onPickTarget(place) {
   try {
-    const threshold = chooseThreshold(place);
-    setStatus(`Loading boundary: ${place.display_name.split(',')[0]}${threshold ? ' (large area, simplifying)' : ''}…`);
-    const full = await fetchBoundary(place.osm_type, place.osm_id, threshold);
-    if (!full.geojson || (full.geojson.type !== 'Polygon' && full.geojson.type !== 'MultiPolygon')) {
-      setStatus(`No area boundary available for "${place.display_name}" — try a different result, or use the pencil button to draw one.`, true);
+    setStatus(`Loading boundary: ${place.display_name.split(',')[0]}${chooseThreshold(place) ? ' (large area, simplifying)' : ''}…`);
+    const found = await resolveBoundary(place);
+    if (!found) {
+      setStatus(`No area boundary found for "${place.display_name}", even after searching for an area with the same name. Pick another result or use the pencil button to draw one.`, true);
       return;
     }
-    const centroid = bboxCentroid(full.geojson);
+    const used = found.place;
+    const centroid = bboxCentroid(found.geojson);
     state.target = {
-      name: place.display_name.split(',')[0],
-      geojson: full.geojson,
+      name: used.display_name.split(',')[0],
+      geojson: found.geojson,
       centroidLat: centroid.lat,
       centroidLon: centroid.lon,
       source: 'api',
       placedAt: null,
-      osmType: place.osm_type,
-      osmId: place.osm_id
+      osmType: used.osm_type,
+      osmId: used.osm_id
     };
-    setStatus('');
+    if (found.substituted) {
+      document.getElementById('targetInput').value = used.display_name;
+      setStatus(`"${place.display_name.split(',')[0]}" is only a point in OpenStreetMap, so the area "${used.display_name}" is used instead.`);
+    } else {
+      setStatus('');
+    }
     updateLayers();
     centerOnLatLon(state.target.centroidLat, state.target.centroidLon);
   } catch (e) {
@@ -512,12 +560,24 @@ async function onPickReference(place) {
     osmId: place.osm_id
   };
   if (state.target) state.target.placedAt = null; // new destination: drop any manual offset, snap back
-  const threshold = chooseThreshold(place);
-  setStatus(`Loading boundary: ${place.display_name.split(',')[0]}${threshold ? ' (large area, simplifying)' : ''}…`);
+  setStatus(`Loading boundary: ${place.display_name.split(',')[0]}${chooseThreshold(place) ? ' (large area, simplifying)' : ''}…`);
   try {
-    const full = await fetchBoundary(place.osm_type, place.osm_id, threshold);
-    if (full.geojson && (full.geojson.type === 'Polygon' || full.geojson.type === 'MultiPolygon')) {
-      state.reference.geojson = full.geojson;
+    const found = await resolveBoundary(place);
+    if (found) {
+      state.reference.geojson = found.geojson;
+      if (found.substituted) {
+        const used = found.place;
+        state.reference.name = used.display_name.split(',')[0];
+        state.reference.lat = parseFloat(used.lat);
+        state.reference.lon = parseFloat(used.lon);
+        state.reference.osmType = used.osm_type;
+        state.reference.osmId = used.osm_id;
+        document.getElementById('refInput').value = used.display_name;
+        setStatus(`"${place.display_name.split(',')[0]}" is only a point in OpenStreetMap, so the area "${used.display_name}" is used instead.`);
+        updateLayers();
+        centerOnLatLon(state.reference.lat, state.reference.lon);
+        return;
+      }
     }
   } catch (e) {
     // fine, falls back to a marker
@@ -586,9 +646,7 @@ async function swapFields() {
       setStatus(`Loading boundary: ${oldReference.name}…`);
       try {
         const full = await fetchBoundary(oldReference.osmType, oldReference.osmId, 0);
-        if (full.geojson && (full.geojson.type === 'Polygon' || full.geojson.type === 'MultiPolygon')) {
-          geojson = full.geojson;
-        }
+        if (hasArea(full.geojson)) geojson = full.geojson;
       } catch (e) { /* handled below via the missing-geojson message */ }
     }
     if (geojson) {
