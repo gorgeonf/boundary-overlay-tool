@@ -127,6 +127,15 @@
     color: #9db0c2;
   }
   .suggestions .meta.point { color: #e0933c; }
+  .suggestions .child { padding-left: 24px; }
+  .suggestions .note {
+    padding-left: 24px;
+    font-size: 11px;
+    font-family: var(--mono);
+    color: #9db0c2;
+    cursor: default;
+  }
+  .suggestions .note:hover { background: transparent; }
   .style-row {
     display: flex;
     gap: 18px;
@@ -185,7 +194,7 @@
 <body>
 
 <header>
-  <h1>Boundary Overlay Tool <span class="ver">v8</span></h1>
+  <h1>Boundary Overlay Tool <span class="ver">v9</span></h1>
   <p class="sub">// take the outline of a city or country, drop it somewhere else, actual size preserved (best at city/country scale, not continent scale)</p>
 
   <div class="row">
@@ -396,6 +405,35 @@ async function findAreaFallbacks(place) {
   );
 }
 
+// For the dropdown: every area that shares a name with a point result, so a
+// point like "Perth, Western Australia" is followed by the areas called Perth
+// (suburb, council area...) and, if OpenStreetMap has one, "Greater Perth".
+// Names must contain the point's name, which drops the state and the country
+// that the same query also returns. Largest bounding box first.
+async function findAreaCandidates(place) {
+  const a = place.address || {};
+  const name = place.name || place.display_name.split(',')[0];
+  const where = [a.state, a.country].filter(Boolean).join(', ');
+  const queries = [name, `Greater ${name}`].map(n => [n, where].filter(Boolean).join(', '));
+  const seen = new Set();
+  const out = [];
+  for (const q of queries) {
+    let results = [];
+    try { results = await searchPlaces(q, 10); } catch (e) { continue; }
+    for (const r of results) {
+      const key = `${r.osm_type}${r.osm_id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const rname = (r.name || r.display_name.split(',')[0]).toLowerCase();
+      if (r.osm_type === 'node') continue;
+      if (r.category !== 'boundary' && r.category !== 'place') continue;
+      if (!rname.includes(name.toLowerCase())) continue;
+      out.push(r);
+    }
+  }
+  return out.sort((x, y) => bboxAreaKm2(y) - bboxAreaKm2(x));
+}
+
 // Returns { place, geojson, substituted } or null if no area could be found.
 // "place" is the result actually used, which differs from the picked one when
 // substituted is true.
@@ -490,13 +528,21 @@ function formatKm(v) {
   if (v >= 10) return v.toFixed(0);
   return v.toFixed(1);
 }
-function bboxSizeKm(r) {
+function bboxDimsKm(r) {
   const bb = (r.boundingbox || []).map(Number); // [south, north, west, east]
-  if (bb.length < 4 || bb.some(isNaN)) return '';
+  if (bb.length < 4 || bb.some(isNaN)) return null;
   const heightKm = Math.abs(bb[1] - bb[0]) * 110.54;
   const midLat = (bb[0] + bb[1]) / 2;
   const widthKm = Math.abs(bb[3] - bb[2]) * 111.32 * Math.cos(midLat * Math.PI / 180);
-  return `${formatKm(widthKm)} x ${formatKm(heightKm)} km`;
+  return { widthKm, heightKm };
+}
+function bboxSizeKm(r) {
+  const d = bboxDimsKm(r);
+  return d ? `${formatKm(d.widthKm)} x ${formatKm(d.heightKm)} km` : '';
+}
+function bboxAreaKm2(r) {
+  const d = bboxDimsKm(r);
+  return d ? d.widthKm * d.heightKm : 0;
 }
 function placeKindLabel(r) {
   const kind = (r.addresstype || r.type || r.category || 'place').replace(/_/g, ' ');
@@ -510,44 +556,85 @@ function wireAutocomplete(inputId, suggBoxId, onPick, rememberPick) {
   const input = document.getElementById(inputId);
   const box = document.getElementById(suggBoxId);
   let debounceTimer = null;
+  let searchToken = 0; // bumped on every keystroke so a slow, older search can't overwrite the list
 
   input.addEventListener('input', () => {
     rememberPick(null);
+    const token = ++searchToken;
     const q = input.value.trim();
     clearTimeout(debounceTimer);
     if (q.length < 2) { box.style.display = 'none'; return; }
     debounceTimer = setTimeout(async () => {
       try {
         const results = await searchPlaces(q, 10);
-        renderSuggestions(results);
+        if (token !== searchToken) return;
+        const rows = renderSuggestions(results);
+        expandPoints(results, rows, token);
       } catch (e) {
         setStatus('Search failed — Nominatim may be busy, try again shortly.', true);
       }
     }, 400);
   });
 
+  function makeRow(r, isChild) {
+    const div = document.createElement('div');
+    if (isChild) div.className = 'child';
+    const name = document.createElement('span');
+    name.textContent = r.display_name;
+    const label = placeKindLabel(r);
+    const meta = document.createElement('span');
+    meta.className = 'meta' + (label.isPoint ? ' point' : '');
+    meta.textContent = label.text;
+    div.appendChild(name);
+    div.appendChild(meta);
+    div.addEventListener('click', () => {
+      input.value = r.display_name;
+      box.style.display = 'none';
+      rememberPick(r);
+      onPick(r);
+    });
+    return div;
+  }
+
   function renderSuggestions(results) {
-    if (!results.length) { box.style.display = 'none'; return; }
+    if (!results.length) { box.style.display = 'none'; return []; }
     box.innerHTML = '';
-    results.forEach((r) => {
-      const div = document.createElement('div');
-      const name = document.createElement('span');
-      name.textContent = r.display_name;
-      const label = placeKindLabel(r);
-      const meta = document.createElement('span');
-      meta.className = 'meta' + (label.isPoint ? ' point' : '');
-      meta.textContent = label.text;
-      div.appendChild(name);
-      div.appendChild(meta);
-      div.addEventListener('click', () => {
-        input.value = r.display_name;
-        box.style.display = 'none';
-        rememberPick(r);
-        onPick(r);
-      });
+    const rows = results.map((r) => {
+      const div = makeRow(r, false);
       box.appendChild(div);
+      return div;
     });
     box.style.display = 'block';
+    return rows;
+  }
+
+  // A point result has no outline, so list the areas that share its name right
+  // under it. Done one point at a time (Nominatim allows ~1 request/second), so
+  // the list fills in over a few seconds. Capped at 3 points per search.
+  async function expandPoints(results, rows, token) {
+    let expanded = 0;
+    for (let i = 0; i < results.length && expanded < 3; i++) {
+      const r = results[i];
+      if (r.osm_type !== 'node') continue;
+      expanded++;
+      const note = document.createElement('div');
+      note.className = 'note';
+      note.textContent = 'looking for areas with this name…';
+      rows[i].after(note);
+      const candidates = await findAreaCandidates(r);
+      if (token !== searchToken) return;
+      if (!candidates.length) {
+        note.textContent = 'no area outline found for this name';
+        continue;
+      }
+      note.remove();
+      let anchor = rows[i];
+      candidates.forEach((c) => {
+        const row = makeRow(c, true);
+        anchor.after(row);
+        anchor = row;
+      });
+    }
   }
 
   document.addEventListener('click', (e) => {
