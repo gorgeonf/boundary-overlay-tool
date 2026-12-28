@@ -127,6 +127,15 @@
     color: #9db0c2;
   }
   .suggestions .meta.point { color: #e0933c; }
+  .style-row input[type="number"], .style-row input[type="text"] {
+    background: var(--ink);
+    color: var(--paper);
+    border: 1px solid var(--line);
+    border-radius: 3px;
+    padding: 4px 6px;
+    font-size: 12px;
+    font-family: var(--mono);
+  }
   .suggestions .child { padding-left: 24px; }
   .suggestions .note {
     padding-left: 24px;
@@ -194,7 +203,7 @@
 <body>
 
 <header>
-  <h1>Boundary Overlay Tool <span class="ver">v9</span></h1>
+  <h1>Boundary Overlay Tool <span class="ver">v10</span></h1>
   <p class="sub">// take the outline of a city or country, drop it somewhere else, actual size preserved (best at city/country scale, not continent scale)</p>
 
   <div class="row">
@@ -205,6 +214,7 @@
         <div class="suggestions" id="targetSuggestions" style="display:none;"></div>
       </div>
       <button class="icon-btn" id="drawBtn" title="Draw your own contour (left-click: add point, right-click: finish)">&#9998;</button>
+      <button class="icon-btn" id="metroBtn" title="Metro area: merge all areas of the same admin level within the radius set below, around the Source area">&#9678;</button>
       <button class="icon-btn" id="targetConfirmBtn" title="Confirm this place and center the map on it">&#8982;</button>
     </div>
     <button class="icon-btn" id="swapBtn" title="Swap source and destination" style="align-self:center;">&#8644;</button>
@@ -242,6 +252,12 @@
       </select>
       <input type="range" id="basemapOpacityRange" min="10" max="100" value="100" title="Basemap opacity">
     </div>
+    <div class="group" title="Used by the metro button. Level empty = same admin level as the Source area. Lower number = bigger areas (6 is often councils, 8 or 10 suburbs).">
+      <span>Metro radius</span>
+      <input type="number" id="metroRadius" value="15" min="1" max="100" step="1" style="width:56px">
+      <span>km, level</span>
+      <input type="text" id="metroLevel" placeholder="auto" style="width:44px">
+    </div>
   </div>
 
   <div class="status" id="status"></div>
@@ -250,6 +266,7 @@
 <div id="map"></div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/polygon-clipping@0.15.7/dist/polygon-clipping.umd.min.js"></script>
 <script>
 const state = {
   target: null,    // { name, geojson, centroidLat, centroidLon, source: 'api'|'custom', placedAt: {lat,lon}|null }
@@ -453,6 +470,128 @@ async function resolveBoundary(place) {
   }
   return null;
 }
+
+// ---- metro area: merge every area of one admin level around a place ----
+// OpenStreetMap has no single outline for "the whole of Perth", so build one:
+// 1. read the admin level of the picked area (Overpass), unless typed in the Level box
+// 2. list every area of that level within the radius of the area's centre (Overpass, ids only)
+// 3. load their outlines (Nominatim lookup, 40 ids per request)
+// 4. merge them into one shape (polygon-clipping); if that fails, keep them as separate
+//    polygons so the result still shows
+const OVERPASS = 'https://overpass-api.de/api/interpreter';
+const OVERPASS_TYPE = { relation: 'rel', way: 'way', node: 'node' };
+const MAX_METRO_AREAS = 150;
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+async function overpassQuery(query) {
+  const res = await fetch(OVERPASS, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'data=' + encodeURIComponent(query)
+  });
+  if (!res.ok) throw new Error(`Overpass answered HTTP ${res.status}`);
+  const data = await res.json();
+  if ((!data.elements || !data.elements.length) && data.remark) throw new Error(`Overpass: ${data.remark}`);
+  return data;
+}
+
+async function detectAdminLevel(osmType, osmId) {
+  const data = await overpassQuery(`[out:json][timeout:25];${OVERPASS_TYPE[osmType]}(${osmId});out tags;`);
+  const tags = (data.elements && data.elements[0] && data.elements[0].tags) || {};
+  return tags.admin_level || null;
+}
+
+async function collectMetro(base, radiusKm, levelOverride, onProgress) {
+  if (!base || !base.osmType || base.osmType === 'node' || !base.osmId) {
+    throw new Error('Pick an area first (a point, or a hand-drawn contour, has no admin level to match).');
+  }
+  const level = levelOverride ? String(levelOverride) : await detectAdminLevel(base.osmType, base.osmId);
+  if (!level) {
+    throw new Error('This area has no admin level in OpenStreetMap. Type a level in the Level box (try 6, 8 or 10).');
+  }
+
+  onProgress(`Looking for admin level ${level} areas within ${radiusKm} km…`);
+  const around = `rel(around:${Math.round(radiusKm * 1000)},${base.lat},${base.lon})`;
+  const found = await overpassQuery(
+    `[out:json][timeout:60];${around}["boundary"="administrative"]["admin_level"="${level}"];out ids;`
+  );
+  const ids = new Set((found.elements || []).map(e => Number(e.id)));
+  if (base.osmType === 'relation') ids.add(Number(base.osmId));
+  if (ids.size > MAX_METRO_AREAS) {
+    throw new Error(`${ids.size} areas at level ${level} within ${radiusKm} km, more than ${MAX_METRO_AREAS}. Reduce the radius, or try a smaller level number (bigger areas).`);
+  }
+
+  const idList = [...ids];
+  const threshold = Number(level) <= 6 ? 0.002 : 0.0005; // outline simplification in degrees
+  const polys = [];
+  const names = [];
+  for (let i = 0; i < idList.length; i += 40) {
+    const chunk = idList.slice(i, i + 40);
+    onProgress(`Loading outlines ${i + 1} to ${i + chunk.length} of ${idList.length}…`);
+    const url = `${NOMINATIM}/lookup?osm_ids=${chunk.map(id => 'R' + id).join(',')}` +
+      `&format=jsonv2&polygon_geojson=1&polygon_threshold=${threshold}`;
+    const res = await throttledFetch(url);
+    if (!res.ok) throw new Error(`Nominatim answered HTTP ${res.status}`);
+    const data = await res.json();
+    for (const item of data) {
+      const g = item.geojson;
+      if (!hasArea(g)) continue;
+      names.push(item.name || item.display_name.split(',')[0]);
+      if (g.type === 'Polygon') polys.push(g.coordinates);
+      else g.coordinates.forEach(p => polys.push(p));
+    }
+  }
+  if (!polys.length) throw new Error(`No outlines came back for the ${idList.length} areas found at level ${level}.`);
+
+  onProgress(`Merging ${names.length} areas…`);
+  let coordinates;
+  let merged = true;
+  try {
+    coordinates = polygonClipping.union(...polys);
+  } catch (e) {
+    coordinates = polys; // merge failed: keep them as separate polygons
+    merged = false;
+  }
+  return { geojson: { type: 'MultiPolygon', coordinates }, level, names, merged };
+}
+
+async function onMetroClick() {
+  const t = state.target;
+  if (!t) { setStatus('Pick a Source area first.', true); return; }
+  const base = t.metroBase || { osmType: t.osmType, osmId: t.osmId, name: t.name, lat: t.centroidLat, lon: t.centroidLon };
+  const radius = Number(document.getElementById('metroRadius').value);
+  if (!(radius >= 1 && radius <= 100)) { setStatus('Metro radius must be between 1 and 100 km.', true); return; }
+  const levelText = document.getElementById('metroLevel').value.trim();
+  try {
+    const m = await collectMetro(base, radius, levelText, (msg) => setStatus(msg));
+    const centroid = bboxCentroid(m.geojson);
+    state.target = {
+      name: `${base.name} metro`,
+      geojson: m.geojson,
+      centroidLat: centroid.lat,
+      centroidLon: centroid.lon,
+      source: 'api',
+      placedAt: null,
+      osmType: null,
+      osmId: null,
+      metroBase: base,
+      members: m.names
+    };
+    const shown = m.names.slice(0, 8).join(', ') + (m.names.length > 8 ? `, +${m.names.length - 8} more` : '');
+    setStatus(`Merged ${m.names.length} areas (admin level ${m.level}, ${radius} km around ${base.name})` +
+      `${m.merged ? '' : ', borders could not be merged'}: ${shown}`);
+    updateLayers();
+    if (targetLayer) map.fitBounds(targetLayer.getBounds(), { padding: [40, 40] });
+  } catch (e) {
+    const hint = e instanceof TypeError ? ' (Overpass or Nominatim could not be reached from the browser)' : '';
+    setStatus(`Metro failed: ${e.message}${hint}`, true);
+  }
+}
+
+document.getElementById('metroBtn').addEventListener('click', onMetroClick);
 
 // ---- geometry helpers ----
 function flattenCoords(geometry) {
@@ -967,7 +1106,10 @@ function updateLayers() {
         dashArray: isPlacedElsewhere ? '5,4' : null
       }
     }).addTo(map);
-    targetLayer.bindPopup(`${state.target.name}${isPlacedElsewhere ? ' — placed here' : ' (actual location)'}<br><span style="font-size:11px;opacity:0.8">Right-click to move</span>`);
+    const membersLine = state.target.members
+      ? `<br><span style="font-size:11px;opacity:0.8">${state.target.members.length} areas: ${state.target.members.slice(0, 40).map(escapeHtml).join(', ')}${state.target.members.length > 40 ? ', …' : ''}</span>`
+      : '';
+    targetLayer.bindPopup(`${escapeHtml(state.target.name)}${isPlacedElsewhere ? ' — placed here' : ' (actual location)'}${membersLine}<br><span style="font-size:11px;opacity:0.8">Right-click to move</span>`);
     targetLayer.on('contextmenu', (e) => { e.originalEvent.preventDefault(); startMove(); });
   }
 }
