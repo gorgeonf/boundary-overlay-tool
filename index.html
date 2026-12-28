@@ -203,7 +203,7 @@
 <body>
 
 <header>
-  <h1>Boundary Overlay Tool <span class="ver">v10</span></h1>
+  <h1>Boundary Overlay Tool <span class="ver">v11</span></h1>
   <p class="sub">// take the outline of a city or country, drop it somewhere else, actual size preserved (best at city/country scale, not continent scale)</p>
 
   <div class="row">
@@ -480,7 +480,26 @@ async function resolveBoundary(place) {
 //    polygons so the result still shows
 const OVERPASS = 'https://overpass-api.de/api/interpreter';
 const OVERPASS_TYPE = { relation: 'rel', way: 'way', node: 'node' };
-const MAX_METRO_AREAS = 150;
+const MAX_METRO_AREAS = 400; // 400 areas = 10 outline requests, about 11 seconds at 1 request/second
+
+// Each outline is simplified on its own, which leaves hairline gaps between
+// neighbouring areas. After merging they show up as thousands of tiny holes,
+// so holes smaller than this (km2) are dropped. Larger holes (a lake, an
+// enclave) are kept.
+const MIN_HOLE_KM2 = 2;
+function ringAreaKm2(ring) {
+  const lat0 = ring.reduce((s, p) => s + p[1], 0) / ring.length;
+  const kx = 111.32 * Math.cos(lat0 * Math.PI / 180);
+  const ky = 110.54;
+  let sum = 0;
+  for (let i = 0; i < ring.length - 1; i++) {
+    sum += (ring[i][0] * kx) * (ring[i + 1][1] * ky) - (ring[i + 1][0] * kx) * (ring[i][1] * ky);
+  }
+  return Math.abs(sum) / 2;
+}
+function dropTinyHoles(multiPolygon) {
+  return multiPolygon.map(poly => [poly[0], ...poly.slice(1).filter(ring => ringAreaKm2(ring) >= MIN_HOLE_KM2)]);
+}
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -550,7 +569,7 @@ async function collectMetro(base, radiusKm, levelOverride, onProgress) {
   let coordinates;
   let merged = true;
   try {
-    coordinates = polygonClipping.union(...polys);
+    coordinates = dropTinyHoles(polygonClipping.union(...polys));
   } catch (e) {
     coordinates = polys; // merge failed: keep them as separate polygons
     merged = false;
