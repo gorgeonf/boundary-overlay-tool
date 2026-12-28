@@ -203,7 +203,7 @@
 <body>
 
 <header>
-  <h1>Boundary Overlay Tool <span class="ver">v11</span></h1>
+  <h1>Boundary Overlay Tool <span class="ver">v12</span></h1>
   <p class="sub">// take the outline of a city or country, drop it somewhere else, actual size preserved (best at city/country scale, not continent scale)</p>
 
   <div class="row">
@@ -257,6 +257,7 @@
       <input type="number" id="metroRadius" value="15" min="1" max="100" step="1" style="width:56px">
       <span>km, level</span>
       <input type="text" id="metroLevel" placeholder="auto" style="width:44px">
+      <label title="Build the metro area automatically when you pick a Source city. Skipped for large areas such as countries and states."><input type="checkbox" id="metroAuto" checked>on pick</label>
     </div>
   </div>
 
@@ -577,7 +578,12 @@ async function collectMetro(base, radiusKm, levelOverride, onProgress) {
   return { geojson: { type: 'MultiPolygon', coordinates }, level, names, merged };
 }
 
+// Bumped by every new metro run and every new Source pick, so a slow run for a
+// city you have already left cannot overwrite the one on screen.
+let metroRun = 0;
+
 async function onMetroClick() {
+  const run = ++metroRun;
   const t = state.target;
   if (!t) { setStatus('Pick a Source area first.', true); return; }
   const base = t.metroBase || { osmType: t.osmType, osmId: t.osmId, name: t.name, lat: t.centroidLat, lon: t.centroidLon };
@@ -585,7 +591,8 @@ async function onMetroClick() {
   if (!(radius >= 1 && radius <= 100)) { setStatus('Metro radius must be between 1 and 100 km.', true); return; }
   const levelText = document.getElementById('metroLevel').value.trim();
   try {
-    const m = await collectMetro(base, radius, levelText, (msg) => setStatus(msg));
+    const m = await collectMetro(base, radius, levelText, (msg) => { if (run === metroRun) setStatus(msg); });
+    if (run !== metroRun) return; // a newer pick or run took over
     const centroid = bboxCentroid(m.geojson);
     state.target = {
       name: `${base.name} metro`,
@@ -605,6 +612,7 @@ async function onMetroClick() {
     updateLayers();
     if (targetLayer) map.fitBounds(targetLayer.getBounds(), { padding: [40, 40] });
   } catch (e) {
+    if (run !== metroRun) return;
     const hint = e instanceof TypeError ? ' (Overpass or Nominatim could not be reached from the browser)' : '';
     setStatus(`Metro failed: ${e.message}${hint}`, true);
   }
@@ -804,6 +812,7 @@ let lastPickedTarget = null;
 let lastPickedReference = null;
 
 async function onPickTarget(place) {
+  metroRun++; // cancel any metro run still going for the previous Source
   try {
     setStatus(`Loading boundary: ${place.display_name.split(',')[0]}${chooseThreshold(place) ? ' (large area, simplifying)' : ''}…`);
     const found = await resolveBoundary(place);
@@ -831,6 +840,9 @@ async function onPickTarget(place) {
     }
     updateLayers();
     centerOnLatLon(state.target.centroidLat, state.target.centroidLon);
+    // City-sized areas only (bounding box 1 degree or less). Countries and
+    // states are already big, and a 15 km circle means nothing for them.
+    if (document.getElementById('metroAuto').checked && chooseThreshold(used) === 0) onMetroClick();
   } catch (e) {
     setStatus('Could not fetch boundary for that place. Try again.', true);
   }
