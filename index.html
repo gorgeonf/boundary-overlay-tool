@@ -203,7 +203,7 @@
 <body>
 
 <header>
-  <h1>Boundary Overlay Tool <span class="ver">v14</span></h1>
+  <h1>Boundary Overlay Tool <span class="ver">v15</span></h1>
   <p class="sub">// take the outline of a city or country, drop it somewhere else, actual size preserved (best at city/country scale, not continent scale)</p>
 
   <div class="row">
@@ -903,7 +903,24 @@ document.getElementById('refInput').addEventListener('keydown', (e) => {
 // point (no fetchable boundary was found for it), so swapping it into the
 // Source slot sometimes has to attempt fetching that boundary for the first
 // time, using the osm_type/osm_id captured back when it was originally picked.
+// Colour, fill and opacity belong to the place, not to the Source/Destination
+// slot, so a swap exchanges them too: Perth keeps its colour wherever it ends up.
+function swapStyles() {
+  [overlayColor, refColor] = [refColor, overlayColor];
+  [overlayFillVisible, refFillVisible] = [refFillVisible, overlayFillVisible];
+  [overlayFillOpacity, refFillOpacity] = [refFillOpacity, overlayFillOpacity];
+  document.getElementById('overlayColorInput').value = overlayColor;
+  document.getElementById('refColorInput').value = refColor;
+  document.getElementById('overlayFillToggle').checked = overlayFillVisible;
+  document.getElementById('refFillToggle').checked = refFillVisible;
+  document.getElementById('overlayOpacityRange').value = Math.round(overlayFillOpacity * 100);
+  document.getElementById('refOpacityRange').value = Math.round(refFillOpacity * 100);
+  document.getElementById('targetSwatch').style.background = overlayColor;
+  document.getElementById('refSwatch').style.background = refColor;
+}
+
 async function swapFields() {
+  swapStyles();
   const oldTarget = state.target;
   const oldReference = state.reference;
 
@@ -913,7 +930,8 @@ async function swapFields() {
     lon: oldTarget.centroidLon,
     geojson: oldTarget.geojson,
     osmType: oldTarget.osmType || null,
-    osmId: oldTarget.osmId || null
+    osmId: oldTarget.osmId || null,
+    urban: oldTarget.urban || null
   } : null;
 
   let newTarget = null;
@@ -936,7 +954,8 @@ async function swapFields() {
         source: 'api',
         placedAt: null,
         osmType: oldReference.osmType || null,
-        osmId: oldReference.osmId || null
+        osmId: oldReference.osmId || null,
+        urban: oldReference.urban || null
       };
     }
   }
