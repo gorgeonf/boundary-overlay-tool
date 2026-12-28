@@ -119,6 +119,14 @@
   .suggestions div:hover, .suggestions div.active {
     background: var(--line);
   }
+  .suggestions .meta {
+    display: block;
+    margin-top: 2px;
+    font-size: 11px;
+    font-family: var(--mono);
+    color: #9db0c2;
+  }
+  .suggestions .meta.point { color: #e0933c; }
   .style-row {
     display: flex;
     gap: 18px;
@@ -177,7 +185,7 @@
 <body>
 
 <header>
-  <h1>Boundary Overlay Tool</h1>
+  <h1>Boundary Overlay Tool <span class="ver">v8</span></h1>
   <p class="sub">// take the outline of a city or country, drop it somewhere else, actual size preserved (best at city/country scale, not continent scale)</p>
 
   <div class="row">
@@ -471,6 +479,32 @@ function centerOnLatLon(lat, lon, zoom) {
   map.setView([lat, lon], zoom || 11, { animate: true });
 }
 
+// ---- dropdown labels: what kind of place, and how big ----
+// Several results can share a name (Perth the point, Perth the suburb, City of
+// Perth the council area...). Each dropdown line shows its kind and the size of
+// its bounding box in km, so you can tell the CBD from the whole city.
+// The size is the bounding box, not the true area, so it overestimates
+// irregular shapes.
+function formatKm(v) {
+  if (v >= 100) return String(Math.round(v));
+  if (v >= 10) return v.toFixed(0);
+  return v.toFixed(1);
+}
+function bboxSizeKm(r) {
+  const bb = (r.boundingbox || []).map(Number); // [south, north, west, east]
+  if (bb.length < 4 || bb.some(isNaN)) return '';
+  const heightKm = Math.abs(bb[1] - bb[0]) * 110.54;
+  const midLat = (bb[0] + bb[1]) / 2;
+  const widthKm = Math.abs(bb[3] - bb[2]) * 111.32 * Math.cos(midLat * Math.PI / 180);
+  return `${formatKm(widthKm)} x ${formatKm(heightKm)} km`;
+}
+function placeKindLabel(r) {
+  const kind = (r.addresstype || r.type || r.category || 'place').replace(/_/g, ' ');
+  if (r.osm_type === 'node') return { text: `${kind}, point only (no outline)`, isPoint: true };
+  const size = bboxSizeKm(r);
+  return { text: size ? `${kind}, box ${size}` : kind, isPoint: false };
+}
+
 // ---- autocomplete wiring ----
 function wireAutocomplete(inputId, suggBoxId, onPick, rememberPick) {
   const input = document.getElementById(inputId);
@@ -484,7 +518,7 @@ function wireAutocomplete(inputId, suggBoxId, onPick, rememberPick) {
     if (q.length < 2) { box.style.display = 'none'; return; }
     debounceTimer = setTimeout(async () => {
       try {
-        const results = await searchPlaces(q);
+        const results = await searchPlaces(q, 10);
         renderSuggestions(results);
       } catch (e) {
         setStatus('Search failed — Nominatim may be busy, try again shortly.', true);
@@ -497,7 +531,14 @@ function wireAutocomplete(inputId, suggBoxId, onPick, rememberPick) {
     box.innerHTML = '';
     results.forEach((r) => {
       const div = document.createElement('div');
-      div.textContent = r.display_name;
+      const name = document.createElement('span');
+      name.textContent = r.display_name;
+      const label = placeKindLabel(r);
+      const meta = document.createElement('span');
+      meta.className = 'meta' + (label.isPoint ? ' point' : '');
+      meta.textContent = label.text;
+      div.appendChild(name);
+      div.appendChild(meta);
       div.addEventListener('click', () => {
         input.value = r.display_name;
         box.style.display = 'none';
