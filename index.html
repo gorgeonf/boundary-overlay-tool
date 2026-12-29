@@ -490,14 +490,27 @@ async function findWalkOutline(place) {
   const lat = parseFloat(place.lat), lon = parseFloat(place.lon);
   if (!isFinite(lat) || !isFinite(lon)) return null;
   const minutes = walkMinutesValue();
-  const json = JSON.stringify({
-    locations: [{ lat, lon }], costing: 'pedestrian', contours: [{ time: minutes }],
-    polygons: true, denoise: 0.3, generalize: 30
-  });
+  const base = { locations: [{ lat, lon }], costing: 'pedestrian', contours: [{ time: minutes }], polygons: true };
+  // Valhalla answers a request it dislikes with HTTP 400 and a JSON reason. Try the
+  // smoothing options first; if the server rejects them, ask again with the bare
+  // request, and only then give up and show the server's own reason.
+  async function ask(body) {
+    const res = await fetch(`${VALHALLA}?json=${encodeURIComponent(JSON.stringify(body))}`);
+    if (res.ok) return res.json();
+    let reason = '';
+    try { const j = await res.json(); reason = j.error ? `${j.error}${j.error_code ? ' (code ' + j.error_code + ')' : ''}` : ''; } catch (e) { /* no JSON body */ }
+    const err = new Error(res.status === 429 ? 'rate limit reached, wait a minute' : `HTTP ${res.status}${reason ? ': ' + reason : ''}`);
+    err.status = res.status;
+    throw err;
+  }
   try {
-    const res = await fetch(`${VALHALLA}?json=${encodeURIComponent(json)}`);
-    if (!res.ok) throw new Error(res.status === 429 ? 'rate limit reached, wait a minute' : 'HTTP ' + res.status);
-    const data = await res.json();
+    let data;
+    try {
+      data = await ask({ ...base, denoise: 0.3, generalize: 30 });
+    } catch (e) {
+      if (e.status !== 400) throw e;
+      data = await ask(base);
+    }
     const f = (data.features || []).find(x => x.geometry && (x.geometry.type === 'Polygon' || x.geometry.type === 'MultiPolygon'));
     if (!f) throw new Error('no area returned');
     return { place, geojson: f.geometry, substituted: false, walkMin: minutes, note: `${minutes} min walk from centre` };
