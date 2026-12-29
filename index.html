@@ -253,7 +253,7 @@
     </div>
     <div class="group" title="Cities: the area reachable on foot from the place's centre point in the minutes set here (drawn by the Valhalla routing server). Countries and states keep their border.">
       <span>Walk area</span>
-      <input type="number" id="walkMinutes" value="45" min="5" max="120" step="5" style="width:56px" title="Walking minutes from the centre point">
+      <input type="number" id="walkMinutes" value="45" min="5" max="60" step="5" style="width:56px" title="Walking minutes from the centre point">
       <span>min</span>
       <button type="button" class="icon-btn" id="walkApply" style="width:auto;height:30px;padding:0 10px;font-size:13px" title="Redraw the walk areas with these minutes (or press Enter in the box)">Apply</button>
     </div>
@@ -480,9 +480,10 @@ const NOT_CITY_TYPES = ['country', 'state', 'province', 'region', 'county', 'sta
 // (no key, fair-use rate limits), asked with a GET so the browser sends no
 // preflight request. The point is Nominatim's own point for the place.
 const VALHALLA = 'https://valhalla1.openstreetmap.de/isochrone';
+const WALK_MAX_MIN = 60; // the public server answers "Exceeded max time: 60" above this
 function walkMinutesValue() {
   const v = Number(document.getElementById('walkMinutes').value);
-  return isFinite(v) && v > 0 ? Math.min(120, Math.max(5, Math.round(v))) : 30;
+  return isFinite(v) && v > 0 ? Math.min(WALK_MAX_MIN, Math.max(5, Math.round(v))) : 30;
 }
 // Returns { ...outline } or { walkError } (never throws), or null if not applicable.
 async function findWalkOutline(place) {
@@ -747,12 +748,17 @@ function wireAutocomplete(inputId, suggBoxId, onPick, rememberPick) {
 let lastPickedTarget = null;
 let lastPickedReference = null;
 
-async function onPickTarget(place) {
+async function onPickTarget(place, opts) {
+  const keepView = !!(opts && opts.keepView); // Apply redraws in place, it must not move the map
   const runId = ++targetPickRun;
   try {
     setStatus(`Loading boundary: ${place.display_name.split(',')[0]}${chooseThreshold(place) ? ' (large area, simplifying)' : ''}…`);
     const found = await resolveOutline(place);
     if (runId !== targetPickRun) return; // a newer Source pick took over
+    if (opts && opts.keepOnError && found && found.walkError && state.target) {
+      setStatus(`Walk area failed: ${found.walkError}. The previous outline was kept.`, true);
+      return;
+    }
     if (!found) {
       setStatus(`No area boundary found for "${place.display_name}", even after searching for an area with the same name. Pick another result or use the pencil button to draw one.`, true);
       return;
@@ -780,15 +786,17 @@ async function onPickTarget(place) {
       setStatus(walkFallbackNote(found));
     }
     updateLayers();
-    centerOnLatLon(state.target.centroidLat, state.target.centroidLon);
+    if (!keepView) centerOnLatLon(state.target.centroidLat, state.target.centroidLon);
   } catch (e) {
     setStatus('Could not fetch boundary for that place. Try again.', true);
   }
 }
 
 let targetPickRun = 0, refPickRun = 0; // a slower, older pick must not overwrite a newer one
-async function onPickReference(place) {
+async function onPickReference(place, opts) {
   const runId = ++refPickRun;
+  const keepView = !!(opts && opts.keepView);
+  const previous = state.reference; // restored if Apply fails
   state.reference = {
     name: place.display_name.split(',')[0],
     lat: parseFloat(place.lat),
@@ -805,13 +813,18 @@ async function onPickReference(place) {
     const found = await resolveOutline(place);
     refFound = found;
     if (runId !== refPickRun) return; // a newer Destination pick took over
+    if (opts && opts.keepOnError && found && found.walkError && previous && previous.geojson) {
+      state.reference = previous;
+      setStatus(`Walk area failed: ${found.walkError}. The previous outline was kept.`, true);
+      return;
+    }
     if (found) {
       state.reference.geojson = found.geojson;
       if (found.walkMin) {
         state.reference.urban = found.note;
         setStatus(walkStatus(found));
         updateLayers();
-        centerOnLatLon(state.reference.lat, state.reference.lon);
+        if (!keepView) centerOnLatLon(state.reference.lat, state.reference.lon);
         return;
       }
       if (found.substituted) {
@@ -824,7 +837,7 @@ async function onPickReference(place) {
         document.getElementById('refInput').value = used.display_name;
         setStatus(`"${place.display_name.split(',')[0]}" is only a point in OpenStreetMap, so the area "${used.display_name}" is used instead.` + walkFallbackNote(found));
         updateLayers();
-        centerOnLatLon(state.reference.lat, state.reference.lon);
+        if (!keepView) centerOnLatLon(state.reference.lat, state.reference.lon);
         return;
       }
     }
@@ -833,15 +846,16 @@ async function onPickReference(place) {
   }
   setStatus(walkFallbackNote(refFound));
   updateLayers();
-  centerOnLatLon(state.reference.lat, state.reference.lon);
+  if (!keepView) centerOnLatLon(state.reference.lat, state.reference.lon);
 }
 
+const REDRAW = { keepView: true, keepOnError: true }; // redraw in place: no map move, keep the old outline on failure
 let outlineTimer = null;
 function redoOutlines() {
   clearTimeout(outlineTimer);
   outlineTimer = setTimeout(() => { // wait until the minutes box stops changing
-    if (state.target && state.target.source === 'api' && state.target.place) onPickTarget(state.target.place);
-    if (state.reference && state.reference.place) onPickReference(state.reference.place);
+    if (state.target && state.target.source === 'api' && state.target.place) onPickTarget(state.target.place, REDRAW);
+    if (state.reference && state.reference.place) onPickReference(state.reference.place, REDRAW);
   }, 600);
 }
 // Minutes are applied only on the Apply button or Enter, not while typing:
