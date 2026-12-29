@@ -203,7 +203,7 @@
 <body>
 
 <header>
-  <h1>Boundary Overlay Tool <span class="ver">v15</span></h1>
+  <h1>Boundary Overlay Tool <span class="ver">v16</span></h1>
   <p class="sub">// take the outline of a city or country, drop it somewhere else, actual size preserved (best at city/country scale, not continent scale)</p>
 
   <div class="row">
@@ -251,8 +251,17 @@
       </select>
       <input type="range" id="basemapOpacityRange" min="10" max="100" value="100" title="Basemap opacity">
     </div>
-    <div class="group" title="City-sized places: use the built-up area of the whole city (suburbs included) instead of the OpenStreetMap border. Untick to get the OpenStreetMap border.">
-      <label><input type="checkbox" id="urbanToggle" checked>Whole city</label>
+    <div class="group" title="Whole city: built-up area, suburbs included. Walk area: everything reachable on foot from the place's centre point in the minutes set here (drawn by the Valhalla routing server). OpenStreetMap border: the plain administrative border.">
+      <span>Outline</span>
+      <select id="outlineMode">
+        <option value="urban" selected>Whole city</option>
+        <option value="walk">Walk area</option>
+        <option value="osm">OpenStreetMap border</option>
+      </select>
+      <span id="walkMinutesWrap" style="display:none;align-items:center;gap:6px">
+        <input type="number" id="walkMinutes" value="30" min="5" max="120" step="5" style="width:56px" title="Walking minutes from the centre point">
+        <span>min</span>
+      </span>
     </div>
   </div>
 
@@ -567,17 +576,73 @@ async function findUrbanOutline(place) {
     geojson: r.t === 'P' ? { type: 'Polygon', coordinates: r.c } : { type: 'MultiPolygon', coordinates: r.c }
   };
 }
-async function resolveOutline(place) {
-  if (document.getElementById('urbanToggle').checked) {
-    const u = await findUrbanOutline(place);
-    if (u) return u;
+// ---- walking-time area (Valhalla isochrone) ----
+// Everything reachable on foot from the picked point in N minutes. Follows the
+// street network, so it stops at water. Uses the public FOSSGIS Valhalla server
+// (no key, fair-use rate limits), asked with a GET so the browser sends no
+// preflight request. The point is Nominatim's own point for the place.
+const VALHALLA = 'https://valhalla1.openstreetmap.de/isochrone';
+function walkMinutesValue() {
+  const v = Number(document.getElementById('walkMinutes').value);
+  return isFinite(v) && v > 0 ? Math.min(120, Math.max(5, Math.round(v))) : 30;
+}
+// Returns { ...outline } or { walkError } (never throws), or null if not applicable.
+async function findWalkOutline(place) {
+  if (NOT_CITY_TYPES.includes(place.addresstype) || chooseThreshold(place) !== 0) return null;
+  const lat = parseFloat(place.lat), lon = parseFloat(place.lon);
+  if (!isFinite(lat) || !isFinite(lon)) return null;
+  const minutes = walkMinutesValue();
+  const json = JSON.stringify({
+    locations: [{ lat, lon }], costing: 'pedestrian', contours: [{ time: minutes }],
+    polygons: true, denoise: 0.3, generalize: 30
+  });
+  try {
+    const res = await fetch(`${VALHALLA}?json=${encodeURIComponent(json)}`);
+    if (!res.ok) throw new Error(res.status === 429 ? 'rate limit reached, wait a minute' : 'HTTP ' + res.status);
+    const data = await res.json();
+    const f = (data.features || []).find(x => x.geometry && (x.geometry.type === 'Polygon' || x.geometry.type === 'MultiPolygon'));
+    if (!f) throw new Error('no area returned');
+    return { place, geojson: f.geometry, substituted: false, walkMin: minutes, note: `${minutes} min walk from centre` };
+  } catch (e) {
+    return { walkError: e instanceof TypeError ? 'the routing server could not be reached from the browser' : (e.message || 'unknown error') };
   }
-  return resolveBoundary(place);
+}
+
+async function resolveOutline(place) {
+  const mode = document.getElementById('outlineMode').value;
+  let walkError = '';
+  if (mode === 'walk') {
+    const w = await findWalkOutline(place);
+    if (w && w.geojson) return w;
+    if (w) walkError = w.walkError;
+  }
+  let found = null;
+  if (mode === 'urban' || walkError) found = await findUrbanOutline(place);
+  if (!found) found = await resolveBoundary(place);
+  if (found && walkError) found.walkError = walkError;
+  return found;
 }
 function urbanStatus(found) {
-  return `Whole-city outline: built-up area of ${found.urbanName}, about ${Math.round(found.urbanKm2)} km². Untick "Whole city" for the OpenStreetMap border.`;
+  return `Whole-city outline: built-up area of ${found.urbanName}, about ${Math.round(found.urbanKm2)} km². Choose "OpenStreetMap border" in Outline for the plain border.`;
 }
-function urbanFallbackNote() {
+function walkStatus(found) {
+  const km2 = Math.round(ringKm2(found.geojson));
+  return `Walk area: ${found.walkMin} min on foot from the centre point of ${found.place.display_name.split(',')[0]}, about ${km2} km². Valhalla routing, OpenStreetMap data.`;
+}
+function ringKm2(g) {
+  const polys = g.type === 'Polygon' ? [g.coordinates] : g.coordinates;
+  let tot = 0;
+  for (const p of polys) p.forEach((ring, k) => {
+    const lat0 = ring.reduce((a, q) => a + q[1], 0) / ring.length;
+    const kx = 111.32 * Math.cos(lat0 * Math.PI / 180), ky = 110.54;
+    let s = 0;
+    for (let i = 0; i < ring.length - 1; i++) s += ring[i][0] * kx * ring[i + 1][1] * ky - ring[i + 1][0] * kx * ring[i][1] * ky;
+    tot += (Math.abs(s) / 2) * (k === 0 ? 1 : -1);
+  });
+  return tot;
+}
+function urbanFallbackNote(found) {
+  if (found && found.walkError) return ` (Walk area failed: ${found.walkError}. Showing the city outline instead.)`;
   return lastUrbanError ? ` (Whole-city outlines not loaded: ${lastUrbanError}. Keep urban-areas.json next to this page and open it through a web server.)` : '';
 }
 
@@ -780,9 +845,11 @@ let lastPickedTarget = null;
 let lastPickedReference = null;
 
 async function onPickTarget(place) {
+  const runId = ++targetPickRun;
   try {
     setStatus(`Loading boundary: ${place.display_name.split(',')[0]}${chooseThreshold(place) ? ' (large area, simplifying)' : ''}…`);
     const found = await resolveOutline(place);
+    if (runId !== targetPickRun) return; // a newer Source pick took over
     if (!found) {
       setStatus(`No area boundary found for "${place.display_name}", even after searching for an area with the same name. Pick another result or use the pencil button to draw one.`, true);
       return;
@@ -798,15 +865,17 @@ async function onPickTarget(place) {
       placedAt: null,
       osmType: used.osm_type,
       osmId: used.osm_id,
-      urban: found.urbanName || null
+      urban: found.note || (found.urbanName ? `Built-up area of ${found.urbanName}` : null)
     };
-    if (found.urbanName) {
-      setStatus(urbanStatus(found));
+    if (found.walkMin) {
+      setStatus(walkStatus(found));
+    } else if (found.urbanName) {
+      setStatus(urbanStatus(found) + urbanFallbackNote(found));
     } else if (found.substituted) {
       document.getElementById('targetInput').value = used.display_name;
       setStatus(`"${place.display_name.split(',')[0]}" is only a point in OpenStreetMap, so the area "${used.display_name}" is used instead.`);
     } else {
-      setStatus(urbanFallbackNote());
+      setStatus(urbanFallbackNote(found));
     }
     updateLayers();
     centerOnLatLon(state.target.centroidLat, state.target.centroidLon);
@@ -815,7 +884,9 @@ async function onPickTarget(place) {
   }
 }
 
+let targetPickRun = 0, refPickRun = 0; // a slower, older pick must not overwrite a newer one
 async function onPickReference(place) {
+  const runId = ++refPickRun;
   state.reference = {
     name: place.display_name.split(',')[0],
     lat: parseFloat(place.lat),
@@ -826,13 +897,16 @@ async function onPickReference(place) {
   };
   if (state.target) state.target.placedAt = null; // new destination: drop any manual offset, snap back
   setStatus(`Loading boundary: ${place.display_name.split(',')[0]}${chooseThreshold(place) ? ' (large area, simplifying)' : ''}…`);
+  let refFound = null;
   try {
     const found = await resolveOutline(place);
+    refFound = found;
+    if (runId !== refPickRun) return; // a newer Destination pick took over
     if (found) {
       state.reference.geojson = found.geojson;
-      if (found.urbanName) {
-        state.reference.urban = found.urbanName;
-        setStatus(urbanStatus(found));
+      if (found.walkMin || found.urbanName) {
+        state.reference.urban = found.note || `Built-up area of ${found.urbanName}`;
+        setStatus(found.walkMin ? walkStatus(found) : urbanStatus(found) + urbanFallbackNote(found));
         updateLayers();
         centerOnLatLon(state.reference.lat, state.reference.lon);
         return;
@@ -854,14 +928,27 @@ async function onPickReference(place) {
   } catch (e) {
     // fine, falls back to a marker
   }
-  setStatus(urbanFallbackNote());
+  setStatus(urbanFallbackNote(refFound));
   updateLayers();
   centerOnLatLon(state.reference.lat, state.reference.lon);
 }
 
-document.getElementById('urbanToggle').addEventListener('change', () => {
-  if (lastPickedTarget && state.target && state.target.source === 'api') onPickTarget(lastPickedTarget);
-  if (lastPickedReference && state.reference) onPickReference(lastPickedReference);
+let outlineTimer = null;
+function redoOutlines() {
+  clearTimeout(outlineTimer);
+  outlineTimer = setTimeout(() => { // wait until the minutes box stops changing
+    if (lastPickedTarget && state.target && state.target.source === 'api') onPickTarget(lastPickedTarget);
+    if (lastPickedReference && state.reference) onPickReference(lastPickedReference);
+  }, 600);
+}
+function showWalkMinutes() {
+  document.getElementById('walkMinutesWrap').style.display =
+    document.getElementById('outlineMode').value === 'walk' ? 'inline-flex' : 'none';
+}
+document.getElementById('outlineMode').addEventListener('change', () => { showWalkMinutes(); redoOutlines(); });
+showWalkMinutes();
+document.getElementById('walkMinutes').addEventListener('input', () => {
+  if (document.getElementById('outlineMode').value === 'walk') redoOutlines();
 });
 
 wireAutocomplete('targetInput', 'targetSuggestions', onPickTarget, (p) => { lastPickedTarget = p; });
@@ -1136,7 +1223,7 @@ function updateLayers() {
       }
     }).addTo(map);
     const membersLine = state.target.urban
-      ? `<br><span style="font-size:11px;opacity:0.8">Built-up area of ${escapeHtml(state.target.urban)}</span>`
+      ? `<br><span style="font-size:11px;opacity:0.8">${escapeHtml(state.target.urban)}</span>`
       : '';
     targetLayer.bindPopup(`${escapeHtml(state.target.name)}${isPlacedElsewhere ? ' — placed here' : ' (actual location)'}${membersLine}<br><span style="font-size:11px;opacity:0.8">Right-click to move</span>`);
     targetLayer.on('contextmenu', (e) => { e.originalEvent.preventDefault(); startMove(); });
