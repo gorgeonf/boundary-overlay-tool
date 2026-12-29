@@ -203,7 +203,7 @@
 <body>
 
 <header>
-  <h1>Boundary Overlay Tool <span class="ver">v16</span></h1>
+  <h1>Boundary Overlay Tool <span class="ver">v17</span></h1>
   <p class="sub">// take the outline of a city or country, drop it somewhere else, actual size preserved (best at city/country scale, not continent scale)</p>
 
   <div class="row">
@@ -231,13 +231,13 @@
   <div class="style-row">
     <div class="group">
       <span>Source</span>
-      <input type="color" id="overlayColorInput" value="#e0933c">
+      <input type="color" id="overlayColorInput" value="#e6007a">
       <label><input type="checkbox" id="overlayFillToggle" checked>fill</label>
       <input type="range" id="overlayOpacityRange" min="0" max="100" value="22" title="Source fill opacity">
     </div>
     <div class="group">
       <span>Destination</span>
-      <input type="color" id="refColorInput" value="#b7c0c6">
+      <input type="color" id="refColorInput" value="#3b2bd9">
       <label><input type="checkbox" id="refFillToggle" checked>fill</label>
       <input type="range" id="refOpacityRange" min="0" max="100" value="18" title="Destination fill opacity">
     </div>
@@ -254,13 +254,14 @@
     <div class="group" title="Whole city: built-up area, suburbs included. Walk area: everything reachable on foot from the place's centre point in the minutes set here (drawn by the Valhalla routing server). OpenStreetMap border: the plain administrative border.">
       <span>Outline</span>
       <select id="outlineMode">
-        <option value="urban" selected>Whole city</option>
-        <option value="walk">Walk area</option>
+        <option value="urban">Whole city</option>
+        <option value="walk" selected>Walk area</option>
         <option value="osm">OpenStreetMap border</option>
       </select>
       <span id="walkMinutesWrap" style="display:none;align-items:center;gap:6px">
-        <input type="number" id="walkMinutes" value="30" min="5" max="120" step="5" style="width:56px" title="Walking minutes from the centre point">
+        <input type="number" id="walkMinutes" value="45" min="5" max="120" step="5" style="width:56px" title="Walking minutes from the centre point">
         <span>min</span>
+        <button type="button" class="icon-btn" id="walkApply" style="width:auto;height:30px;padding:0 10px;font-size:13px" title="Redraw the walk areas with these minutes (or press Enter in the box)">Apply</button>
       </span>
     </div>
   </div>
@@ -277,11 +278,11 @@ const state = {
   reference: null  // { name, geojson (optional), lat, lon }
 };
 
-let overlayColor = '#e0933c';
+let overlayColor = '#e6007a';
 let overlayFillVisible = true;
 let overlayFillOpacity = 0.22;
 
-let refColor = '#b7c0c6';
+let refColor = '#3b2bd9';
 let refFillVisible = true;
 let refFillOpacity = 0.18;
 
@@ -947,8 +948,14 @@ function showWalkMinutes() {
 }
 document.getElementById('outlineMode').addEventListener('change', () => { showWalkMinutes(); redoOutlines(); });
 showWalkMinutes();
-document.getElementById('walkMinutes').addEventListener('input', () => {
+// Minutes are applied only on the Apply button or Enter, not while typing:
+// typing 45 would otherwise send a request for 4, then for 45.
+function applyWalkMinutes() {
   if (document.getElementById('outlineMode').value === 'walk') redoOutlines();
+}
+document.getElementById('walkApply').addEventListener('click', applyWalkMinutes);
+document.getElementById('walkMinutes').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') applyWalkMinutes();
 });
 
 wireAutocomplete('targetInput', 'targetSuggestions', onPickTarget, (p) => { lastPickedTarget = p; });
