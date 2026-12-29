@@ -233,13 +233,13 @@
       <span>Source</span>
       <input type="color" id="overlayColorInput" value="#e6007a">
       <label><input type="checkbox" id="overlayFillToggle" checked>fill</label>
-      <input type="range" id="overlayOpacityRange" min="0" max="100" value="22" title="Source fill opacity">
+      <input type="range" id="overlayOpacityRange" min="0" max="100" value="30" title="Source fill opacity">
     </div>
     <div class="group">
       <span>Destination</span>
       <input type="color" id="refColorInput" value="#3b2bd9">
       <label><input type="checkbox" id="refFillToggle" checked>fill</label>
-      <input type="range" id="refOpacityRange" min="0" max="100" value="18" title="Destination fill opacity">
+      <input type="range" id="refOpacityRange" min="0" max="100" value="26" title="Destination fill opacity">
     </div>
     <div class="group">
       <span>Basemap</span>
@@ -251,13 +251,13 @@
       </select>
       <input type="range" id="basemapOpacityRange" min="10" max="100" value="100" title="Basemap opacity">
     </div>
-    <div class="group" title="Both layers are drawn for both places, in the place's colour. Solid line, stronger fill: walk area (what you can reach on foot from the centre point; measures walkability, not size). Dashed line, lighter fill: city outline (whole built-up city at true size; use it to compare sizes). The tick boxes show or hide each layer for both places.">
+    <div class="group" title="Both layers are drawn for both places, in the place's colour. Solid thick line: walk area (what you can reach on foot from the centre point; measures walkability, not size). Dashed (Source) or dotted (Destination) line: city outline (whole built-up city at true size; use it to compare sizes). The tick boxes show or hide each layer for both places.">
       <label><input type="checkbox" id="showWalk" checked>Walk area</label>
       <input type="number" id="walkMinutes" value="45" min="5" max="60" step="5" style="width:56px" title="Walking minutes from the centre point (the public server allows up to 60)">
       <span>min</span>
       <button type="button" class="icon-btn" id="walkApply" style="width:auto;height:30px;padding:0 10px;font-size:13px" title="Redraw the walk areas with these minutes (or press Enter in the box)">Apply</button>
       <label><input type="checkbox" id="showCity" checked>City outline</label>
-      <span style="opacity:0.7;font-size:12px">solid = walk, dashed = city</span>
+      <span style="opacity:0.7;font-size:12px">solid = walk, dashes = Source city, dots = Destination city</span>
     </div>
   </div>
 
@@ -275,11 +275,11 @@ const state = {
 
 let overlayColor = '#e6007a';
 let overlayFillVisible = true;
-let overlayFillOpacity = 0.22;
+let overlayFillOpacity = 0.30;
 
 let refColor = '#3b2bd9';
 let refFillVisible = true;
-let refFillOpacity = 0.18;
+let refFillOpacity = 0.26;
 
 let basemapOpacity = 1;
 
@@ -1223,19 +1223,31 @@ function endMove() {
 }
 
 // ---- rendering ----
-// One featureGroup per place: city outline underneath (dashed line, light fill),
-// walk area on top (solid line, stronger fill), both in the place's colour.
+// The two city outlines are big and overlap, so colour alone is not enough to tell
+// them apart: the Source city line is dashed, the Destination city line is dotted,
+// and the city fill is very light so the two fills do not blend into one colour.
+const DASHES = '12,7';
+const DOTS = '1,8';
+// One featureGroup per place: city outline underneath (dashed or dotted line),
+// walk area on top (solid thicker line), both in the place's colour. The slider
+// sets the city fill; the walk fill is 70% of it, because it is drawn over the
+// city fill and the two add up where they overlap.
 // A place without shapes (a drawn contour) is drawn as one plain polygon.
-function buildSlotLayer(slot, color, fillVisible, fillOpacity, transform, plainWeight) {
+function buildSlotLayer(slot, color, fillVisible, fillOpacity, transform, plainWeight, cityDash) {
   const showWalk = document.getElementById('showWalk').checked;
   const showCity = document.getElementById('showCity').checked;
   const layers = [];
-  const add = (g, weight, dash, mul) => layers.push(L.geoJSON(transform(g), {
-    style: { color, weight, dashArray: dash, fillColor: color, fillOpacity: fillVisible ? Math.min(1, fillOpacity * mul) : 0 }
-  }));
+  const add = (g, weight, dash, mul) => {
+    const shape = transform(g);
+    // a soft white edge under the coloured line, so the line stays visible on any basemap
+    layers.push(L.geoJSON(shape, { interactive: false, style: { color: '#ffffff', weight: weight + 3, opacity: 0.55, fill: false } }));
+    layers.push(L.geoJSON(shape, {
+      style: { color, weight, dashArray: dash, lineCap: dash === DOTS ? 'round' : 'butt', fillColor: color, fillOpacity: fillVisible ? Math.min(1, fillOpacity * mul) : 0 }
+    }));
+  };
   if (slot.shapes) {
-    if (showCity && slot.shapes.city) add(slot.shapes.city, 1.5, '6,5', 0.5);
-    if (showWalk && slot.shapes.walk) add(slot.shapes.walk, 2.5, null, 1.5);
+    if (showCity && slot.shapes.city) add(slot.shapes.city, 2.5, cityDash, 1);
+    if (showWalk && slot.shapes.walk) add(slot.shapes.walk, 3, null, 0.7);
   } else if (slot.geojson) {
     add(slot.geojson, plainWeight, null, 1);
   }
@@ -1247,7 +1259,7 @@ function updateLayers() {
   if (targetLayer) { map.removeLayer(targetLayer); targetLayer = null; }
 
   if (state.reference) {
-    refLayer = buildSlotLayer(state.reference, refColor, refFillVisible, refFillOpacity, g => g, 1.5);
+    refLayer = buildSlotLayer(state.reference, refColor, refFillVisible, refFillOpacity, g => g, 1.5, DOTS);
     if (!refLayer) { // no outline to draw (not found, or both layers hidden): show the point
       refLayer = L.circleMarker([state.reference.lat, state.reference.lon], {
         radius: 6, color: refColor, weight: 1.5, fillColor: refColor, fillOpacity: refFillVisible ? 0.9 : 0
@@ -1262,7 +1274,7 @@ function updateLayers() {
     const placement = currentPlacement();
     const isPlacedElsewhere = !(placement.lat === state.target.centroidLat && placement.lon === state.target.centroidLon);
     const transform = g => translateGeometry(g, state.target.centroidLat, state.target.centroidLon, placement.lat, placement.lon);
-    targetLayer = buildSlotLayer(state.target, overlayColor, overlayFillVisible, overlayFillOpacity, transform, 2);
+    targetLayer = buildSlotLayer(state.target, overlayColor, overlayFillVisible, overlayFillOpacity, transform, 2, DASHES);
     if (!targetLayer) {
       targetLayer = L.circleMarker([placement.lat, placement.lon], {
         radius: 6, color: overlayColor, weight: 1.5, fillColor: overlayColor, fillOpacity: overlayFillVisible ? 0.9 : 0
