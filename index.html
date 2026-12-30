@@ -194,6 +194,26 @@
     flex: 1;
     background: #0a1420;
   }
+  /* neighbourhood chooser: covers the whole page until validated or skipped */
+  #areaPicker { display: none; position: fixed; inset: 0; z-index: 5000; background: rgba(5,10,18,0.88); align-items: center; justify-content: center; }
+  .ap-box { width: min(1150px, 96vw); height: min(780px, 92vh); background: var(--ink-2); border: 1px solid var(--line); border-radius: 4px; display: flex; flex-direction: column; }
+  .ap-head { padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  #apTitle { font-weight: 700; font-size: 15px; }
+  #apSub { font-size: 12px; color: #9db0c2; margin-top: 3px; }
+  .ap-body { flex: 1; display: flex; min-height: 0; }
+  .ap-side { width: 300px; display: flex; flex-direction: column; border-right: 1px solid var(--line); padding: 10px; gap: 8px; }
+  .ap-side input[type="text"] { width: 100%; padding: 7px 9px; background: var(--ink); border: 1px solid var(--line); color: var(--paper); border-radius: 3px; font-size: 13px; }
+  .ap-actions { display: flex; gap: 6px; }
+  #apList { flex: 1; overflow-y: auto; font-size: 13px; }
+  .ap-item { display: flex; align-items: center; gap: 7px; padding: 3px 2px; cursor: pointer; }
+  .ap-item small { color: #9db0c2; margin-left: auto; white-space: nowrap; }
+  #apMap { flex: 1; min-width: 0; background: #dfe5e3; }
+  .ap-foot { padding: 10px 16px; border-top: 1px solid var(--line); display: flex; align-items: center; gap: 10px; }
+  .ap-foot .grow { flex: 1; font-size: 12px; color: #9db0c2; }
+  .ap-btn { padding: 8px 14px; border: 1px solid var(--line); background: var(--ink); color: var(--paper); border-radius: 3px; font-size: 13px; cursor: pointer; }
+  .ap-btn:hover:not(:disabled) { background: var(--line); }
+  .ap-btn:disabled { opacity: 0.45; cursor: default; }
+  .ap-btn.primary { background: #e0933c; border-color: #e0933c; color: #0e1b2b; font-weight: 700; }
   .leaflet-popup-content-wrapper, .leaflet-popup-tip {
     background: var(--ink-2);
     color: var(--paper);
@@ -203,7 +223,7 @@
 <body>
 
 <header>
-  <h1>Boundary Overlay Tool <span class="ver">v20</span></h1>
+  <h1>Boundary Overlay Tool <span class="ver">v21</span></h1>
   <p class="sub">// take the outline of a city or country, drop it somewhere else, actual size preserved (best at city/country scale, not continent scale)</p>
 
   <div class="row">
@@ -215,6 +235,7 @@
       </div>
       <button class="icon-btn" id="drawBtn" title="Draw your own contour (left-click: add point, right-click: finish)">&#9998;</button>
       <button class="icon-btn" id="targetConfirmBtn" title="Confirm this place and center the map on it">&#8982;</button>
+      <button class="icon-btn" id="targetAreasBtn" title="Choose which neighbourhoods make up the Source city">&#9638;</button>
     </div>
     <button class="icon-btn" id="swapBtn" title="Swap source and destination" style="align-self:center;">&#8644;</button>
     <div class="field">
@@ -225,6 +246,7 @@
       </div>
       <button class="icon-btn" id="recenterContourBtn" title="Snap the contour back onto the destination">&#8635;</button>
       <button class="icon-btn" id="refConfirmBtn" title="Confirm this place and center the map on it">&#8982;</button>
+      <button class="icon-btn" id="refAreasBtn" title="Choose which neighbourhoods make up the Destination city">&#9638;</button>
     </div>
   </div>
 
@@ -257,6 +279,7 @@
       <span>min</span>
       <button type="button" class="icon-btn" id="walkApply" style="width:auto;height:30px;padding:0 10px;font-size:13px" title="Redraw the walk areas with these minutes (or press Enter in the box)">Apply</button>
       <label><input type="checkbox" id="showCity" checked>City outline</label>
+      <label title="After you pick a city, open the chooser where you tick the neighbourhoods that make up the city outline"><input type="checkbox" id="askAreas" checked>Choose areas on pick</label>
       <span style="opacity:0.7;font-size:12px">solid = walk, dashes = Source city, dots = Destination city</span>
     </div>
   </div>
@@ -266,7 +289,31 @@
 
 <div id="map"></div>
 
+<div id="areaPicker">
+  <div class="ap-box">
+    <div class="ap-head"><div id="apTitle"></div><div id="apSub"></div></div>
+    <div class="ap-body">
+      <div class="ap-side">
+        <input type="text" id="apFilter" placeholder="Filter by name" autocomplete="off">
+        <div class="ap-actions">
+          <button type="button" class="ap-btn" id="apAll">Tick all shown</button>
+          <button type="button" class="ap-btn" id="apNone">Clear</button>
+        </div>
+        <div id="apList"></div>
+      </div>
+      <div id="apMap"></div>
+    </div>
+    <div class="ap-foot">
+      <span class="grow" id="apCount"></span>
+      <button type="button" class="ap-btn" id="apCancel" title="Close and keep what is drawn now">Cancel</button>
+      <button type="button" class="ap-btn" id="apWhole" title="Skip the choice: use the whole city outline">Use whole city outline</button>
+      <button type="button" class="ap-btn primary" id="apOk" disabled>Validate</button>
+    </div>
+  </div>
+</div>
+
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/polygon-clipping@0.15.7/dist/polygon-clipping.umd.min.js"></script>
 <script>
 const state = {
   target: null,    // { name, geojson, shapes:{walk,city}, info, centroidLat, centroidLon (the point), source: 'api'|'custom', placedAt: {lat,lon}|null }
@@ -668,9 +715,14 @@ function describeSlot(slot) {
   if (!i) return '';
   const parts = [];
   if (i.walk) parts.push(`walk area ${i.walk.min} min: ${fmtKm2(i.walk.km2)}`);
-  if (i.city) parts.push(i.city.kind === 'built-up area'
-    ? `city outline (built-up area of ${i.city.name}): ${fmtKm2(i.city.km2)}`
-    : `city outline (OpenStreetMap border): ${fmtKm2(i.city.km2)}`);
+  if (i.city) {
+    if (i.city.kind === 'built-up area') parts.push(`city outline (built-up area of ${i.city.name}): ${fmtKm2(i.city.km2)}`);
+    else if (i.city.kind === 'selected areas') {
+      const n = i.city.name;
+      const shown = n.slice(0, 6).join(', ') + (n.length > 6 ? `, +${n.length - 6} more` : '');
+      parts.push(`city outline (${n.length} chosen areas: ${shown}): ${fmtKm2(i.city.km2)}`);
+    } else parts.push(`city outline (OpenStreetMap border): ${fmtKm2(i.city.km2)}`);
+  }
   let s = `${slot.name}: ${parts.join('; ') || 'no outline'}.`;
   if (i.walkError) s += ` Walk area failed: ${i.walkError}${i.walk ? ' (previous one kept)' : ''}.`;
   if (i.urbanError) s += ` Built-up outlines not loaded (${i.urbanError}): keep urban-areas.json next to this page and open it through a web server.`;
@@ -912,6 +964,7 @@ async function onPickTarget(place) {
     refreshStatus();
     updateLayers();
     centerOnLatLon(s.anchor.lat, s.anchor.lon);
+    if (document.getElementById('askAreas').checked) openAreaPicker('target', true);
   } catch (e) {
     setStatus('Could not fetch outlines for that place. Try again.', true);
   }
@@ -945,6 +998,7 @@ async function onPickReference(place) {
   }
   updateLayers();
   centerOnLatLon(state.reference.lat, state.reference.lon);
+  if (runId === refPickRun && state.reference.shapes && document.getElementById('askAreas').checked) openAreaPicker('ref', true);
 }
 
 // Apply: redraw only the walk areas with the new minutes (both places at once).
@@ -979,6 +1033,291 @@ document.getElementById('walkMinutes').addEventListener('keydown', (e) => {
 });
 document.getElementById('showWalk').addEventListener('change', () => updateLayers());
 document.getElementById('showCity').addEventListener('change', () => updateLayers());
+
+
+// ---- choose neighbourhoods: build the city outline from the areas you pick ----
+// After a city is picked, OpenStreetMap is asked (Overpass) for the areas of
+// level 9 to 11 inside the city's box, which is where suburbs and neighbourhoods
+// usually sit. Their outlines come from Nominatim. You tick the ones you want
+// (list or map), and the city outline becomes the merge of those areas. Whether
+// a city has such areas in OpenStreetMap depends on the city.
+const OVERPASS = 'https://overpass-api.de/api/interpreter';
+const AREA_LEVELS = '^(9|10|11)$';
+const MAX_AREAS = 400;       // 400 areas = 8 outline requests, started 1.1 s apart
+const MIN_HOLE_KM2 = 0.2;    // merging separately simplified outlines leaves hairline holes; drop the tiny ones
+const outlineCache = new Map();   // relation id -> { name, polys }
+const candidateCache = new Map(); // place key -> { list, capped, total }
+let pickerRun = 0;                // bumped on every open and close, so stale loads are ignored
+let picker = null;
+let pickerMap = null, pickerGroup = null;
+
+function ringAreaKm2(ring) {
+  const lat0 = ring.reduce((s, p) => s + p[1], 0) / ring.length;
+  const kx = 111.32 * Math.cos(lat0 * Math.PI / 180), ky = 110.54;
+  let sum = 0;
+  for (let i = 0; i < ring.length - 1; i++) sum += (ring[i][0] * kx) * (ring[i + 1][1] * ky) - (ring[i + 1][0] * kx) * (ring[i][1] * ky);
+  return Math.abs(sum) / 2;
+}
+function dropTinyHoles(multiPolygon) {
+  return multiPolygon.map(poly => [poly[0], ...poly.slice(1).filter(ring => ringAreaKm2(ring) >= MIN_HOLE_KM2)]);
+}
+function polyAreaKm2(poly) {
+  return ringAreaKm2(poly[0]) - poly.slice(1).reduce((s, r) => s + ringAreaKm2(r), 0);
+}
+function normText(s) { return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase(); }
+
+async function overpassQuery(query) {
+  const res = await fetch(OVERPASS, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'data=' + encodeURIComponent(query)
+  });
+  if (!res.ok) throw new Error(`Overpass answered HTTP ${res.status}`);
+  const data = await res.json();
+  if ((!data.elements || !data.elements.length) && data.remark) throw new Error(`Overpass: ${data.remark}`);
+  return data;
+}
+
+function slotAnchor(slot) {
+  return slot.centroidLat !== undefined ? { lat: slot.centroidLat, lon: slot.centroidLon } : { lat: slot.lat, lon: slot.lon };
+}
+// The box to search: the box of the whole-city outline, or 0.2 degrees around the point.
+function pickerRegion(slot) {
+  const g = slot.cityFull || (slot.shapes && (slot.shapes.city || slot.shapes.walk));
+  const a = slotAnchor(slot);
+  let w = a.lon - 0.2, e = a.lon + 0.2, s = a.lat - 0.2, n = a.lat + 0.2;
+  if (g) {
+    const pts = flattenCoords(g);
+    w = Infinity; e = -Infinity; s = Infinity; n = -Infinity;
+    for (const [x, y] of pts) { if (x < w) w = x; if (x > e) e = x; if (y < s) s = y; if (y > n) n = y; }
+    w -= 0.01; e += 0.01; s -= 0.01; n += 0.01;
+  }
+  if (n - s > 4 || e - w > 4) throw new Error('this place is too large to list neighbourhoods for');
+  return { s, w, n, e };
+}
+
+async function findAreaCandidates(slot, onProgress) {
+  const place = slot.place;
+  const key = `${place.osm_type}${place.osm_id}|${place.lat},${place.lon}`;
+  if (candidateCache.has(key)) return candidateCache.get(key);
+  const r = pickerRegion(slot);
+  const bb = `${r.s.toFixed(4)},${r.w.toFixed(4)},${r.n.toFixed(4)},${r.e.toFixed(4)}`;
+  onProgress('Looking for neighbourhoods in OpenStreetMap…');
+  const data = await overpassQuery(
+    `[out:json][timeout:60];(` +
+    `rel["boundary"="administrative"]["admin_level"~"${AREA_LEVELS}"](${bb});` +
+    `rel["place"~"^(suburb|neighbourhood|quarter)$"]["type"="boundary"](${bb});` +
+    `);out tags center;`
+  );
+  const byId = new Map();
+  for (const el of data.elements || []) {
+    if (el.type !== 'relation' || !el.tags || !el.tags.name) continue;
+    byId.set(Number(el.id), { id: Number(el.id), name: el.tags.name, level: el.tags.admin_level || el.tags.place || '', center: el.center || null });
+  }
+  let list = [...byId.values()];
+  const total = list.length;
+  let capped = false;
+  if (list.length > MAX_AREAS) {
+    const a = slotAnchor(slot);
+    const dist = c => c.center ? Math.hypot((c.center.lon - a.lon) * Math.cos(a.lat * Math.PI / 180), c.center.lat - a.lat) : Infinity;
+    list = list.sort((x, y) => dist(x) - dist(y)).slice(0, MAX_AREAS);
+    capped = true;
+  }
+  const missing = list.map(c => c.id).filter(id => !outlineCache.has(id));
+  const chunks = [];
+  for (let i = 0; i < missing.length; i += 50) chunks.push(missing.slice(i, i + 50));
+  let loaded = list.length - missing.length;
+  if (missing.length) onProgress(`Loading ${list.length} neighbourhood outlines…`);
+  await Promise.all(chunks.map(async (chunk) => {
+    const url = `${NOMINATIM}/lookup?osm_ids=${chunk.map(id => 'R' + id).join(',')}` +
+      `&format=jsonv2&polygon_geojson=1&polygon_threshold=0.0005`;
+    const res = await throttledFetch(url);
+    if (!res.ok) throw new Error(`Nominatim answered HTTP ${res.status}`);
+    const rows = await res.json();
+    for (const id of chunk) outlineCache.set(id, { polys: [] }); // also remembers "no outline"
+    for (const item of rows) {
+      const g = item.geojson;
+      if (!hasArea(g)) continue;
+      outlineCache.set(Number(item.osm_id), { polys: g.type === 'Polygon' ? [g.coordinates] : g.coordinates });
+    }
+    loaded += chunk.length;
+    onProgress(`Loaded ${loaded} of ${list.length} outlines…`);
+  }));
+  const out = [];
+  for (const c of list) {
+    const entry = outlineCache.get(c.id);
+    if (!entry || !entry.polys.length) continue;
+    out.push({ id: c.id, name: c.name, level: c.level, polys: entry.polys, km2: entry.polys.reduce((s, p) => s + polyAreaKm2(p), 0) });
+  }
+  out.sort((x, y) => x.name.localeCompare(y.name));
+  const result = { list: out, capped, total };
+  candidateCache.set(key, result);
+  return result;
+}
+
+function pickerEl(id) { return document.getElementById(id); }
+function showPicker(title, msg) {
+  pickerEl('apTitle').textContent = title;
+  pickerEl('apSub').textContent = msg;
+  pickerEl('apList').innerHTML = '';
+  pickerEl('apCount').textContent = '';
+  pickerEl('apOk').disabled = true;
+  pickerEl('apWhole').disabled = true;
+  pickerEl('areaPicker').style.display = 'flex';
+}
+function hidePicker() {
+  pickerRun++;
+  picker = null;
+  pickerEl('areaPicker').style.display = 'none';
+}
+
+async function openAreaPicker(which, auto) {
+  const slot = which === 'target' ? state.target : state.reference;
+  const label = which === 'target' ? 'Source' : 'Destination';
+  if (!slot || !slot.place || !slot.shapes) { if (!auto) setStatus(`Pick a ${label} city first.`, true); return; }
+  if (NOT_CITY_TYPES.includes(slot.place.addresstype) || chooseThreshold(slot.place) !== 0) {
+    if (!auto) setStatus(`Neighbourhoods only apply to a city, and ${slot.name} is not one.`, true);
+    return;
+  }
+  const run = ++pickerRun;
+  showPicker(`${label}: ${slot.name}`, 'Loading neighbourhoods…');
+  let found;
+  try {
+    found = await findAreaCandidates(slot, (m) => { if (run === pickerRun) pickerEl('apSub').textContent = m; });
+  } catch (e) {
+    if (run !== pickerRun) return;
+    hidePicker();
+    const hint = e instanceof TypeError ? ' (Overpass or Nominatim could not be reached from the browser)' : '';
+    setStatus(`Neighbourhood list failed: ${e.message}${hint}. The whole-city outline is kept.`, true);
+    return;
+  }
+  if (run !== pickerRun) return; // closed or replaced while loading
+  if (!found.list.length) {
+    hidePicker();
+    refreshStatus();
+    setStatus(`${statusEl.textContent}  No neighbourhood outlines found in OpenStreetMap for ${slot.name}, so the whole-city outline is kept.`);
+    return;
+  }
+  buildPicker(which, slot, label, found);
+}
+
+function areaStyle(selected, color) {
+  return selected
+    ? { color, weight: 2, fillColor: color, fillOpacity: 0.45 }
+    : { color: '#5f6f80', weight: 1, fillColor: '#5f6f80', fillOpacity: 0.07 };
+}
+
+function buildPicker(which, slot, label, found) {
+  const color = which === 'target' ? overlayColor : refColor;
+  const valid = new Set(found.list.map(c => c.id));
+  picker = { which, slot, found, color, selected: new Set((slot.areaSel || []).filter(id => valid.has(id))), layers: new Map() };
+  pickerEl('apTitle').textContent = `${label}: choose the areas that represent ${slot.name}`;
+  pickerEl('apSub').textContent = `${found.list.length} areas found${found.capped ? ` (the ${MAX_AREAS} closest of ${found.total})` : ''}. Tick them in the list or click them on the map, then Validate. The city outline becomes the merge of the areas you pick.`;
+  pickerEl('apWhole').disabled = false;
+  pickerEl('apFilter').value = '';
+
+  if (!pickerMap) {
+    pickerMap = L.map('apMap', { zoomControl: true });
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(pickerMap);
+  }
+  if (pickerGroup) pickerMap.removeLayer(pickerGroup);
+  pickerGroup = L.featureGroup().addTo(pickerMap);
+  for (const c of found.list) {
+    const layer = L.geoJSON({ type: 'MultiPolygon', coordinates: c.polys }, { style: areaStyle(picker.selected.has(c.id), color) });
+    layer.bindTooltip(`${c.name} (${Math.round(c.km2 * 10) / 10} km²)`, { sticky: true });
+    layer.on('click', () => toggleArea(c.id));
+    layer.addTo(pickerGroup);
+    picker.layers.set(c.id, layer);
+  }
+  renderPickerList();
+  updatePickerCount();
+  setTimeout(() => { // the map is only measurable once its box is visible
+    pickerMap.invalidateSize();
+    pickerMap.fitBounds(pickerGroup.getBounds(), { padding: [20, 20] });
+  }, 60);
+}
+
+function renderPickerList() {
+  if (!picker) return;
+  const f = normText(pickerEl('apFilter').value.trim());
+  pickerEl('apList').innerHTML = picker.found.list
+    .filter(c => !f || normText(c.name).includes(f))
+    .map(c => `<label class="ap-item"><input type="checkbox" data-id="${c.id}"${picker.selected.has(c.id) ? ' checked' : ''}>` +
+      `<span>${escapeHtml(c.name)}</span><small>${Math.round(c.km2 * 10) / 10} km²</small></label>`).join('');
+}
+function updatePickerCount() {
+  if (!picker) return;
+  const chosen = picker.found.list.filter(c => picker.selected.has(c.id));
+  const km2 = chosen.reduce((s, c) => s + c.km2, 0);
+  pickerEl('apCount').textContent = chosen.length ? `${chosen.length} selected, about ${fmtKm2(km2)}` : 'Nothing selected yet';
+  pickerEl('apOk').disabled = chosen.length === 0;
+}
+function toggleArea(id, force) {
+  if (!picker) return;
+  const on = force === undefined ? !picker.selected.has(id) : force;
+  if (on) picker.selected.add(id); else picker.selected.delete(id);
+  picker.layers.get(id).setStyle(areaStyle(on, picker.color));
+  const box = pickerEl('apList').querySelector(`input[data-id="${id}"]`);
+  if (box) box.checked = on;
+  updatePickerCount();
+}
+
+pickerEl('apList').addEventListener('change', (e) => {
+  if (e.target && e.target.dataset && e.target.dataset.id) toggleArea(Number(e.target.dataset.id), e.target.checked);
+});
+pickerEl('apFilter').addEventListener('input', renderPickerList);
+pickerEl('apAll').addEventListener('click', () => {
+  if (!picker) return;
+  const f = normText(pickerEl('apFilter').value.trim());
+  picker.found.list.filter(c => !f || normText(c.name).includes(f)).forEach(c => toggleArea(c.id, true));
+});
+pickerEl('apNone').addEventListener('click', () => {
+  if (!picker) return;
+  [...picker.selected].forEach(id => toggleArea(id, false));
+});
+pickerEl('apCancel').addEventListener('click', hidePicker);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && pickerEl('areaPicker').style.display === 'flex') hidePicker();
+});
+
+// Back to the whole-city outline (the one found when the city was picked).
+pickerEl('apWhole').addEventListener('click', () => {
+  if (!picker) return;
+  const slot = picker.slot;
+  if (slot.cityFull) { slot.shapes.city = slot.cityFull; slot.info.city = slot.infoFull; }
+  slot.areaSel = null;
+  hidePicker();
+  refreshStatus();
+  updateLayers();
+});
+
+pickerEl('apOk').addEventListener('click', () => {
+  if (!picker) return;
+  const slot = picker.slot;
+  const chosen = picker.found.list.filter(c => picker.selected.has(c.id));
+  if (!chosen.length) return;
+  if (!slot.cityFull) { slot.cityFull = slot.shapes.city; slot.infoFull = slot.info.city; }
+  const polys = [];
+  chosen.forEach(c => c.polys.forEach(p => polys.push(p)));
+  let coordinates, merged = true;
+  try {
+    if (typeof polygonClipping === 'undefined') throw new Error('merge library missing');
+    coordinates = dropTinyHoles(polygonClipping.union(...polys));
+  } catch (e) {
+    coordinates = polys; // merge failed: keep the areas as separate polygons so they still show
+    merged = false;
+  }
+  slot.shapes.city = { type: 'MultiPolygon', coordinates };
+  slot.info.city = { kind: 'selected areas', name: chosen.map(c => c.name), km2: ringKm2(slot.shapes.city) };
+  slot.areaSel = chosen.map(c => c.id);
+  hidePicker();
+  refreshStatus();
+  if (!merged) setStatus(`${statusEl.textContent}  (The area borders could not be merged, so they are drawn separately.)`);
+  updateLayers();
+});
+
+document.getElementById('targetAreasBtn').addEventListener('click', () => openAreaPicker('target', false));
+document.getElementById('refAreasBtn').addEventListener('click', () => openAreaPicker('ref', false));
 
 wireAutocomplete('targetInput', 'targetSuggestions', onPickTarget, (p) => { lastPickedTarget = p; });
 wireAutocomplete('refInput', 'refSuggestions', onPickReference, (p) => { lastPickedReference = p; });
@@ -1047,6 +1386,7 @@ async function swapFields() {
     geojson: oldTarget.geojson,
     shapes: oldTarget.shapes || null,
     info: oldTarget.info || null,
+    cityFull: oldTarget.cityFull || null, infoFull: oldTarget.infoFull || null, areaSel: oldTarget.areaSel || null,
     osmType: oldTarget.osmType || null,
     osmId: oldTarget.osmId || null,
     place: oldTarget.place || null
@@ -1069,6 +1409,7 @@ async function swapFields() {
         geojson,
         shapes,
         info: oldReference.info || null,
+        cityFull: oldReference.cityFull || null, infoFull: oldReference.infoFull || null, areaSel: oldReference.areaSel || null,
         centroidLat: oldReference.lat,
         centroidLon: oldReference.lon,
         source: 'api',
