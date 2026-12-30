@@ -223,7 +223,7 @@
 <body>
 
 <header>
-  <h1>Boundary Overlay Tool <span class="ver">v21</span></h1>
+  <h1>Boundary Overlay Tool <span class="ver">v22</span></h1>
   <p class="sub">// take the outline of a city or country, drop it somewhere else, actual size preserved (best at city/country scale, not continent scale)</p>
 
   <div class="row">
@@ -273,15 +273,6 @@
       </select>
       <input type="range" id="basemapOpacityRange" min="10" max="100" value="100" title="Basemap opacity">
     </div>
-    <div class="group" title="Both layers are drawn for both places, in the place's colour. Solid thick line: walk area (what you can reach on foot from the centre point; measures walkability, not size). Dashed (Source) or dotted (Destination) line: city outline (whole built-up city at true size; use it to compare sizes). The tick boxes show or hide each layer for both places.">
-      <label><input type="checkbox" id="showWalk" checked>Walk area</label>
-      <input type="number" id="walkMinutes" value="45" min="5" max="60" step="5" style="width:56px" title="Walking minutes from the centre point (the public server allows up to 60)">
-      <span>min</span>
-      <button type="button" class="icon-btn" id="walkApply" style="width:auto;height:30px;padding:0 10px;font-size:13px" title="Redraw the walk areas with these minutes (or press Enter in the box)">Apply</button>
-      <label><input type="checkbox" id="showCity" checked>City outline</label>
-      <label title="After you pick a city, open the chooser where you tick the neighbourhoods that make up the city outline"><input type="checkbox" id="askAreas" checked>Choose areas on pick</label>
-      <span style="opacity:0.7;font-size:12px">solid = walk, dashes = Source city, dots = Destination city</span>
-    </div>
   </div>
 
   <div class="status" id="status"></div>
@@ -316,7 +307,7 @@
 <script src="https://cdn.jsdelivr.net/npm/polygon-clipping@0.15.7/dist/polygon-clipping.umd.min.js"></script>
 <script>
 const state = {
-  target: null,    // { name, geojson, shapes:{walk,city}, info, centroidLat, centroidLon (the point), source: 'api'|'custom', placedAt: {lat,lon}|null }
+  target: null,    // { name, geojson (what is drawn), cityFull (whole-city outline), info, centroidLat, centroidLon (centre of what is drawn), source: 'api'|'custom', placedAt: {lat,lon}|null }
   reference: null  // { name, geojson (optional), lat, lon }
 };
 
@@ -619,55 +610,6 @@ async function findUrbanOutline(place) {
     geojson: r.t === 'P' ? { type: 'Polygon', coordinates: r.c } : { type: 'MultiPolygon', coordinates: r.c }
   };
 }
-// ---- walking-time area (Valhalla isochrone) ----
-// Everything reachable on foot from the picked point in N minutes. Follows the
-// street network, so it stops at water. Uses the public FOSSGIS Valhalla server
-// (no key, fair-use rate limits), asked with a GET so the browser sends no
-// preflight request. The point is Nominatim's own point for the place.
-const VALHALLA = 'https://valhalla1.openstreetmap.de/isochrone';
-const WALK_MAX_MIN = 60; // the public server answers "Exceeded max time: 60" above this
-function walkMinutesValue() {
-  const v = Number(document.getElementById('walkMinutes').value);
-  return isFinite(v) && v > 0 ? Math.min(WALK_MAX_MIN, Math.max(5, Math.round(v))) : 30;
-}
-// Returns { ...outline } or { walkError } (never throws), or null if not applicable.
-async function findWalkOutline(place) {
-  if (NOT_CITY_TYPES.includes(place.addresstype) || chooseThreshold(place) !== 0) return null;
-  const lat = parseFloat(place.lat), lon = parseFloat(place.lon);
-  if (!isFinite(lat) || !isFinite(lon)) return null;
-  const minutes = walkMinutesValue();
-  const base = { locations: [{ lat, lon }], costing: 'pedestrian', contours: [{ time: minutes }], polygons: true };
-  // Valhalla answers a request it dislikes with HTTP 400 and a JSON reason. Try the
-  // smoothing options first; if the server rejects them, ask again with the bare
-  // request, and only then give up and show the server's own reason.
-  async function ask(body) {
-    const res = await fetch(`${VALHALLA}?json=${encodeURIComponent(JSON.stringify(body))}`);
-    if (res.ok) return res.json();
-    let reason = '';
-    try { const j = await res.json(); reason = j.error ? `${j.error}${j.error_code ? ' (code ' + j.error_code + ')' : ''}` : ''; } catch (e) { /* no JSON body */ }
-    const err = new Error(res.status === 429 ? 'rate limit reached, wait a minute' : `HTTP ${res.status}${reason ? ': ' + reason : ''}`);
-    err.status = res.status;
-    throw err;
-  }
-  try {
-    let data;
-    try {
-      data = await ask({ ...base, denoise: 0.3, generalize: 30 });
-    } catch (e) {
-      if (e.status !== 400) throw e;
-      data = await ask(base);
-    }
-    const f = (data.features || []).find(x => x.geometry && (x.geometry.type === 'Polygon' || x.geometry.type === 'MultiPolygon'));
-    if (!f) throw new Error('no area returned');
-    return { place, geojson: f.geometry, substituted: false, walkMin: minutes, note: `${minutes} min walk from centre` };
-  } catch (e) {
-    return { walkError: e instanceof TypeError ? 'the routing server could not be reached from the browser' : (e.message || 'unknown error') };
-  }
-}
-
-// Cities get a walk area. Countries, states and counties keep their OpenStreetMap
-// border (a walk area means nothing for them). If the routing server fails, the
-// OpenStreetMap border is used too, with a note.
 function ringKm2(g) {
   const polys = g.type === 'Polygon' ? [g.coordinates] : g.coordinates;
   let tot = 0;
@@ -680,31 +622,24 @@ function ringKm2(g) {
   });
   return tot;
 }
-// ---- both outlines of a picked place ----
-// walk area (Valhalla) and city outline (built-up area, or the OpenStreetMap
-// border when there is no built-up match) are fetched together; the tick boxes
-// only decide what is drawn, so toggling them needs no new request.
-async function loadOutlines(place) {
-  const [walk, urban] = await Promise.all([findWalkOutline(place), findUrbanOutline(place)]);
+// ---- the outline of a picked place ----
+// Default: the whole city (built-up area, or the OpenStreetMap border when there
+// is no built-up match). Choosing neighbourhoods in the chooser replaces it.
+async function loadWholeCity(place) {
+  const urban = await findUrbanOutline(place);
   const urbanError = lastUrbanError;
-  let city = null, used = place;
   if (urban) {
-    city = { geojson: urban.geojson, kind: 'built-up area', name: urban.urbanName, km2: urban.urbanKm2 };
-  } else {
-    const b = await resolveBoundary(place);
-    if (b) { used = b.place; city = { geojson: b.geojson, kind: 'border', name: null, km2: ringKm2(b.geojson) }; }
+    return { place, used: place, urbanError, city: { geojson: urban.geojson, kind: 'built-up area', name: urban.urbanName, km2: urban.urbanKm2 } };
   }
-  return {
-    place, used, city, urbanError,
-    walk: walk && walk.geojson ? { geojson: walk.geojson, min: walk.walkMin, km2: ringKm2(walk.geojson) } : null,
-    walkError: walk && walk.walkError ? walk.walkError : ''
-  };
+  const b = await resolveBoundary(place);
+  if (b) return { place, used: b.place, urbanError, city: { geojson: b.geojson, kind: 'border', name: null, km2: ringKm2(b.geojson) } };
+  return { place, used: place, urbanError, city: null };
 }
+function cityInfo(c) { return { kind: c.kind, name: c.name, km2: c.km2 }; }
 function infoFrom(set) {
   return {
-    walk: set.walk ? { min: set.walk.min, km2: set.walk.km2 } : null,
-    city: set.city ? { kind: set.city.kind, name: set.city.name, km2: set.city.km2 } : null,
-    walkError: set.walkError, urbanError: set.urbanError,
+    city: cityInfo(set.city),
+    urbanError: set.urbanError,
     pointName: set.place.display_name.split(',')[0],
     substitutedTo: set.used !== set.place ? set.used.display_name : ''
   };
@@ -712,35 +647,33 @@ function infoFrom(set) {
 function fmtKm2(v) { return Math.round(v).toLocaleString('en') + ' km²'; }
 function describeSlot(slot) {
   const i = slot && slot.info;
-  if (!i) return '';
-  const parts = [];
-  if (i.walk) parts.push(`walk area ${i.walk.min} min: ${fmtKm2(i.walk.km2)}`);
-  if (i.city) {
-    if (i.city.kind === 'built-up area') parts.push(`city outline (built-up area of ${i.city.name}): ${fmtKm2(i.city.km2)}`);
-    else if (i.city.kind === 'selected areas') {
-      const n = i.city.name;
-      const shown = n.slice(0, 6).join(', ') + (n.length > 6 ? `, +${n.length - 6} more` : '');
-      parts.push(`city outline (${n.length} chosen areas: ${shown}): ${fmtKm2(i.city.km2)}`);
-    } else parts.push(`city outline (OpenStreetMap border): ${fmtKm2(i.city.km2)}`);
+  if (!i || !i.city) return '';
+  const c = i.city;
+  let s;
+  if (c.kind === 'selected areas') {
+    const shown = c.name.slice(0, 6).join(', ') + (c.name.length > 6 ? `, +${c.name.length - 6} more` : '');
+    s = `${slot.name}: ${c.name.length} chosen areas (${shown}): ${fmtKm2(c.km2)}.`;
+  } else if (c.kind === 'built-up area') {
+    s = `${slot.name}: whole city, no areas chosen (built-up area of ${c.name}): ${fmtKm2(c.km2)}.`;
+  } else {
+    s = `${slot.name}: whole city, no areas chosen (OpenStreetMap border): ${fmtKm2(c.km2)}.`;
   }
-  let s = `${slot.name}: ${parts.join('; ') || 'no outline'}.`;
-  if (i.walkError) s += ` Walk area failed: ${i.walkError}${i.walk ? ' (previous one kept)' : ''}.`;
   if (i.urbanError) s += ` Built-up outlines not loaded (${i.urbanError}): keep urban-areas.json next to this page and open it through a web server.`;
-  if (i.substitutedTo) s += ` "${i.pointName}" is only a point in OpenStreetMap, so the area "${i.substitutedTo}" is used for the city outline.`;
+  if (i.substitutedTo) s += ` "${i.pointName}" is only a point in OpenStreetMap, so the area "${i.substitutedTo}" is used for the whole city.`;
   return s;
 }
 function refreshStatus(isErr) {
   setStatus([describeSlot(state.target), describeSlot(state.reference)].filter(Boolean).join('  |  '), isErr);
 }
-// Shapes, anchor point and info for a slot built from a loaded set.
-function slotParts(set) {
-  const g = (set.walk && set.walk.geojson) || (set.city && set.city.geojson);
-  const lat = parseFloat(set.place.lat), lon = parseFloat(set.place.lon);
-  const c = isFinite(lat) && isFinite(lon) ? { lat, lon } : bboxCentroid(g);
-  return {
-    geojson: g, anchor: c, info: infoFrom(set),
-    shapes: { walk: set.walk ? set.walk.geojson : null, city: set.city ? set.city.geojson : null }
-  };
+// After the drawn outline changes, its centre is what gets placed on the other city.
+function reanchor(which, slot) {
+  const c = bboxCentroid(slot.geojson);
+  if (which === 'target') { slot.centroidLat = c.lat; slot.centroidLon = c.lon; }
+  else { slot.lat = c.lat; slot.lon = c.lon; }
+}
+function fitSlot(which) {
+  const layer = which === 'target' ? targetLayer : refLayer;
+  if (layer && layer.getBounds) map.fitBounds(layer.getBounds(), { padding: [40, 40], maxZoom: 13 });
 }
 
 function escapeHtml(s) {
@@ -946,27 +879,28 @@ let targetPickRun = 0, refPickRun = 0; // a slower, older pick must not overwrit
 async function onPickTarget(place) {
   const runId = ++targetPickRun;
   try {
-    setStatus(`Loading outlines: ${place.display_name.split(',')[0]}…`);
-    const set = await loadOutlines(place);
+    setStatus(`Loading outline: ${place.display_name.split(',')[0]}…`);
+    const set = await loadWholeCity(place);
     if (runId !== targetPickRun) return; // a newer Source pick took over
-    if (!set.walk && !set.city) {
-      setStatus(`No outline found for "${place.display_name}".${set.walkError ? ' Walk area failed: ' + set.walkError + '.' : ''} Pick another result or use the pencil button to draw one.`, true);
+    if (!set.city) {
+      setStatus(`No outline found for "${place.display_name}". Pick another result or use the pencil button to draw one.`, true);
       return;
     }
-    const s = slotParts(set);
+    const c = bboxCentroid(set.city.geojson);
     state.target = {
       name: place.display_name.split(',')[0],
-      geojson: s.geojson, shapes: s.shapes, info: s.info,
-      centroidLat: s.anchor.lat, centroidLon: s.anchor.lon, // the walk starts here, and this point is what gets placed on the destination
+      geojson: set.city.geojson, cityFull: set.city.geojson, infoFull: cityInfo(set.city), info: infoFrom(set),
+      centroidLat: c.lat, centroidLon: c.lon,
       source: 'api', placedAt: null,
       osmType: place.osm_type, osmId: place.osm_id, place
     };
     refreshStatus();
     updateLayers();
-    centerOnLatLon(s.anchor.lat, s.anchor.lon);
-    if (document.getElementById('askAreas').checked) openAreaPicker('target', true);
+    const pl = currentPlacement();
+    centerOnLatLon(pl.lat, pl.lon);
+    openAreaPicker('target', true);
   } catch (e) {
-    setStatus('Could not fetch outlines for that place. Try again.', true);
+    setStatus('Could not fetch the outline for that place. Try again.', true);
   }
 }
 
@@ -976,64 +910,33 @@ async function onPickReference(place) {
     name: place.display_name.split(',')[0],
     lat: parseFloat(place.lat),
     lon: parseFloat(place.lon),
-    geojson: null, shapes: null, info: null,
+    geojson: null, cityFull: null, info: null,
     osmType: place.osm_type, osmId: place.osm_id, place
   };
   if (state.target) state.target.placedAt = null; // new destination: drop any manual offset, snap back
-  setStatus(`Loading outlines: ${place.display_name.split(',')[0]}…`);
+  setStatus(`Loading outline: ${place.display_name.split(',')[0]}…`);
   try {
-    const set = await loadOutlines(place);
+    const set = await loadWholeCity(place);
     if (runId !== refPickRun) return; // a newer Destination pick took over
-    if (set.walk || set.city) {
-      const s = slotParts(set);
-      state.reference.geojson = s.geojson;
-      state.reference.shapes = s.shapes;
-      state.reference.info = s.info;
+    if (set.city) {
+      const c = bboxCentroid(set.city.geojson);
+      state.reference.geojson = set.city.geojson;
+      state.reference.cityFull = set.city.geojson;
+      state.reference.infoFull = cityInfo(set.city);
+      state.reference.info = infoFrom(set);
+      state.reference.lat = c.lat;
+      state.reference.lon = c.lon;
       refreshStatus();
     } else {
-      setStatus(`No outline found for "${place.display_name}", showing a marker.${set.walkError ? ' Walk area failed: ' + set.walkError + '.' : ''}`, true);
+      setStatus(`No outline found for "${place.display_name}", showing a marker.`, true);
     }
   } catch (e) {
-    setStatus('Could not fetch outlines for that place. Showing a marker.', true);
+    setStatus('Could not fetch the outline for that place. Showing a marker.', true);
   }
   updateLayers();
   centerOnLatLon(state.reference.lat, state.reference.lon);
-  if (runId === refPickRun && state.reference.shapes && document.getElementById('askAreas').checked) openAreaPicker('ref', true);
+  if (runId === refPickRun && state.reference.cityFull) openAreaPicker('ref', true);
 }
-
-// Apply: redraw only the walk areas with the new minutes (both places at once).
-// A failed request keeps the previous walk area. Typing alone does nothing, so
-// typing 45 does not send requests for 4 and then 45.
-let applyRun = 0;
-async function applyWalkMinutes() {
-  const slots = [state.target, state.reference].filter(s => s && s.place && s.shapes);
-  if (!slots.length) { setStatus('Pick a Source or a Destination first.', true); return; }
-  const run = ++applyRun;
-  const minutes = walkMinutesValue();
-  document.getElementById('walkMinutes').value = minutes;
-  setStatus(`Redrawing walk areas (${minutes} min)…`);
-  const results = await Promise.all(slots.map(s => findWalkOutline(s.place)));
-  if (run !== applyRun) return; // a newer Apply took over
-  slots.forEach((s, i) => {
-    const r = results[i];
-    if (r && r.geojson) {
-      s.shapes.walk = r.geojson;
-      s.info.walk = { min: r.walkMin, km2: ringKm2(r.geojson) };
-      s.info.walkError = '';
-    } else if (r && r.walkError) {
-      s.info.walkError = r.walkError;
-    }
-  });
-  refreshStatus(slots.some(s => s.info.walkError));
-  updateLayers();
-}
-document.getElementById('walkApply').addEventListener('click', applyWalkMinutes);
-document.getElementById('walkMinutes').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') applyWalkMinutes();
-});
-document.getElementById('showWalk').addEventListener('change', () => updateLayers());
-document.getElementById('showCity').addEventListener('change', () => updateLayers());
-
 
 // ---- choose neighbourhoods: build the city outline from the areas you pick ----
 // After a city is picked, OpenStreetMap is asked (Overpass) for the areas of
@@ -1083,7 +986,7 @@ function slotAnchor(slot) {
 }
 // The box to search: the box of the whole-city outline, or 0.2 degrees around the point.
 function pickerRegion(slot) {
-  const g = slot.cityFull || (slot.shapes && (slot.shapes.city || slot.shapes.walk));
+  const g = slot.cityFull;
   const a = slotAnchor(slot);
   let w = a.lon - 0.2, e = a.lon + 0.2, s = a.lat - 0.2, n = a.lat + 0.2;
   if (g) {
@@ -1174,7 +1077,7 @@ function hidePicker() {
 async function openAreaPicker(which, auto) {
   const slot = which === 'target' ? state.target : state.reference;
   const label = which === 'target' ? 'Source' : 'Destination';
-  if (!slot || !slot.place || !slot.shapes) { if (!auto) setStatus(`Pick a ${label} city first.`, true); return; }
+  if (!slot || !slot.place || !slot.cityFull) { if (!auto) setStatus(`Pick a ${label} city first.`, true); return; }
   if (NOT_CITY_TYPES.includes(slot.place.addresstype) || chooseThreshold(slot.place) !== 0) {
     if (!auto) setStatus(`Neighbourhoods only apply to a city, and ${slot.name} is not one.`, true);
     return;
@@ -1212,7 +1115,7 @@ function buildPicker(which, slot, label, found) {
   const valid = new Set(found.list.map(c => c.id));
   picker = { which, slot, found, color, selected: new Set((slot.areaSel || []).filter(id => valid.has(id))), layers: new Map() };
   pickerEl('apTitle').textContent = `${label}: choose the areas that represent ${slot.name}`;
-  pickerEl('apSub').textContent = `${found.list.length} areas found${found.capped ? ` (the ${MAX_AREAS} closest of ${found.total})` : ''}. Tick them in the list or click them on the map, then Validate. The city outline becomes the merge of the areas you pick.`;
+  pickerEl('apSub').textContent = `${found.list.length} areas found${found.capped ? ` (the ${MAX_AREAS} closest of ${found.total})` : ''}. Tick them in the list or click them on the map, then Validate. With nothing chosen, the whole city is used.`;
   pickerEl('apWhole').disabled = false;
   pickerEl('apFilter').value = '';
 
@@ -1283,20 +1186,22 @@ document.addEventListener('keydown', (e) => {
 // Back to the whole-city outline (the one found when the city was picked).
 pickerEl('apWhole').addEventListener('click', () => {
   if (!picker) return;
-  const slot = picker.slot;
-  if (slot.cityFull) { slot.shapes.city = slot.cityFull; slot.info.city = slot.infoFull; }
+  const { slot, which } = picker;
+  slot.geojson = slot.cityFull;
+  slot.info.city = slot.infoFull;
   slot.areaSel = null;
+  reanchor(which, slot);
   hidePicker();
   refreshStatus();
   updateLayers();
+  fitSlot(which);
 });
 
 pickerEl('apOk').addEventListener('click', () => {
   if (!picker) return;
-  const slot = picker.slot;
+  const { slot, which } = picker;
   const chosen = picker.found.list.filter(c => picker.selected.has(c.id));
   if (!chosen.length) return;
-  if (!slot.cityFull) { slot.cityFull = slot.shapes.city; slot.infoFull = slot.info.city; }
   const polys = [];
   chosen.forEach(c => c.polys.forEach(p => polys.push(p)));
   let coordinates, merged = true;
@@ -1307,13 +1212,15 @@ pickerEl('apOk').addEventListener('click', () => {
     coordinates = polys; // merge failed: keep the areas as separate polygons so they still show
     merged = false;
   }
-  slot.shapes.city = { type: 'MultiPolygon', coordinates };
-  slot.info.city = { kind: 'selected areas', name: chosen.map(c => c.name), km2: ringKm2(slot.shapes.city) };
+  slot.geojson = { type: 'MultiPolygon', coordinates };
+  slot.info.city = { kind: 'selected areas', name: chosen.map(c => c.name), km2: ringKm2(slot.geojson) };
   slot.areaSel = chosen.map(c => c.id);
+  reanchor(which, slot);
   hidePicker();
   refreshStatus();
   if (!merged) setStatus(`${statusEl.textContent}  (The area borders could not be merged, so they are drawn separately.)`);
   updateLayers();
+  fitSlot(which);
 });
 
 document.getElementById('targetAreasBtn').addEventListener('click', () => openAreaPicker('target', false));
@@ -1384,9 +1291,8 @@ async function swapFields() {
     lat: oldTarget.centroidLat,
     lon: oldTarget.centroidLon,
     geojson: oldTarget.geojson,
-    shapes: oldTarget.shapes || null,
-    info: oldTarget.info || null,
-    cityFull: oldTarget.cityFull || null, infoFull: oldTarget.infoFull || null, areaSel: oldTarget.areaSel || null,
+    cityFull: oldTarget.cityFull || null, infoFull: oldTarget.infoFull || null,
+    info: oldTarget.info || null, areaSel: oldTarget.areaSel || null,
     osmType: oldTarget.osmType || null,
     osmId: oldTarget.osmId || null,
     place: oldTarget.place || null
@@ -1395,21 +1301,22 @@ async function swapFields() {
   let newTarget = null;
   if (oldReference) {
     let geojson = oldReference.geojson;
-    let shapes = oldReference.shapes || null;
+    let fetched = false;
     if (!geojson && oldReference.osmType && oldReference.osmId) {
       setStatus(`Loading boundary: ${oldReference.name}…`);
       try {
         const full = await fetchBoundary(oldReference.osmType, oldReference.osmId, 0);
-        if (hasArea(full.geojson)) { geojson = full.geojson; shapes = { walk: null, city: geojson }; }
+        if (hasArea(full.geojson)) { geojson = full.geojson; fetched = true; }
       } catch (e) { /* handled below via the missing-geojson message */ }
     }
     if (geojson) {
       newTarget = {
         name: oldReference.name,
         geojson,
-        shapes,
+        cityFull: oldReference.cityFull || (fetched ? geojson : null),
+        infoFull: oldReference.infoFull || null,
         info: oldReference.info || null,
-        cityFull: oldReference.cityFull || null, infoFull: oldReference.infoFull || null, areaSel: oldReference.areaSel || null,
+        areaSel: oldReference.areaSel || null,
         centroidLat: oldReference.lat,
         centroidLon: oldReference.lon,
         source: 'api',
@@ -1564,35 +1471,15 @@ function endMove() {
 }
 
 // ---- rendering ----
-// The two city outlines are big and overlap, so colour alone is not enough to tell
-// them apart: the Source city line is dashed, the Destination city line is dotted,
-// and the city fill is very light so the two fills do not blend into one colour.
-const DASHES = '12,7';
-const DOTS = '1,8';
-// One featureGroup per place: city outline underneath (dashed or dotted line),
-// walk area on top (solid thicker line), both in the place's colour. The slider
-// sets the city fill; the walk fill is 70% of it, because it is drawn over the
-// city fill and the two add up where they overlap.
-// A place without shapes (a drawn contour) is drawn as one plain polygon.
-function buildSlotLayer(slot, color, fillVisible, fillOpacity, transform, plainWeight, cityDash) {
-  const showWalk = document.getElementById('showWalk').checked;
-  const showCity = document.getElementById('showCity').checked;
-  const layers = [];
-  const add = (g, weight, dash, mul) => {
-    const shape = transform(g);
-    // a soft white edge under the coloured line, so the line stays visible on any basemap
-    layers.push(L.geoJSON(shape, { interactive: false, style: { color: '#ffffff', weight: weight + 3, opacity: 0.55, fill: false } }));
-    layers.push(L.geoJSON(shape, {
-      style: { color, weight, dashArray: dash, lineCap: dash === DOTS ? 'round' : 'butt', fillColor: color, fillOpacity: fillVisible ? Math.min(1, fillOpacity * mul) : 0 }
-    }));
-  };
-  if (slot.shapes) {
-    if (showCity && slot.shapes.city) add(slot.shapes.city, 2.5, cityDash, 1);
-    if (showWalk && slot.shapes.walk) add(slot.shapes.walk, 3, null, 0.7);
-  } else if (slot.geojson) {
-    add(slot.geojson, plainWeight, null, 1);
-  }
-  return layers.length ? L.featureGroup(layers).addTo(map) : null;
+// One outline per city, in the city's colour, over a soft white edge so the line
+// stays visible on any basemap. What is drawn is the chosen areas merged, or the
+// whole city when nothing is chosen.
+function buildSlotLayer(slot, color, fillVisible, fillOpacity, transform, weight) {
+  if (!slot.geojson) return null;
+  const shape = transform(slot.geojson);
+  const halo = L.geoJSON(shape, { interactive: false, style: { color: '#ffffff', weight: weight + 3, opacity: 0.55, fill: false } });
+  const main = L.geoJSON(shape, { style: { color, weight, fillColor: color, fillOpacity: fillVisible ? fillOpacity : 0 } });
+  return L.featureGroup([halo, main]).addTo(map);
 }
 
 function updateLayers() {
@@ -1600,8 +1487,8 @@ function updateLayers() {
   if (targetLayer) { map.removeLayer(targetLayer); targetLayer = null; }
 
   if (state.reference) {
-    refLayer = buildSlotLayer(state.reference, refColor, refFillVisible, refFillOpacity, g => g, 1.5, DOTS);
-    if (!refLayer) { // no outline to draw (not found, or both layers hidden): show the point
+    refLayer = buildSlotLayer(state.reference, refColor, refFillVisible, refFillOpacity, g => g, 2.5);
+    if (!refLayer) {
       refLayer = L.circleMarker([state.reference.lat, state.reference.lon], {
         radius: 6, color: refColor, weight: 1.5, fillColor: refColor, fillOpacity: refFillVisible ? 0.9 : 0
       }).addTo(map);
@@ -1615,7 +1502,7 @@ function updateLayers() {
     const placement = currentPlacement();
     const isPlacedElsewhere = !(placement.lat === state.target.centroidLat && placement.lon === state.target.centroidLon);
     const transform = g => translateGeometry(g, state.target.centroidLat, state.target.centroidLon, placement.lat, placement.lon);
-    targetLayer = buildSlotLayer(state.target, overlayColor, overlayFillVisible, overlayFillOpacity, transform, 2, DASHES);
+    targetLayer = buildSlotLayer(state.target, overlayColor, overlayFillVisible, overlayFillOpacity, transform, 2.5);
     if (!targetLayer) {
       targetLayer = L.circleMarker([placement.lat, placement.lon], {
         radius: 6, color: overlayColor, weight: 1.5, fillColor: overlayColor, fillOpacity: overlayFillVisible ? 0.9 : 0
